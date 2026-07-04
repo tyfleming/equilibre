@@ -57,7 +57,12 @@ def test_league_robustness():
     
     # Assert exact array equality
     assert jnp.allclose(carry1, carry2, atol=1e-6), "Hidden state mismatch after param restoration!"
-    assert jnp.allclose(logits1, logits2, atol=1e-6), "Action logits mismatch after param restoration!"
+    logits_equal = jax.tree_util.tree_all(jax.tree_util.tree_map(
+        lambda left, right: jnp.allclose(left, right, atol=1e-6),
+        logits1,
+        logits2,
+    ))
+    assert logits_equal, "Action logits mismatch after param restoration!"
     assert jnp.allclose(val1, val2, atol=1e-6), "State value mismatch after param restoration!"
     
     # Clean up temp file

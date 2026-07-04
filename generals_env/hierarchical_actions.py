@@ -115,3 +115,41 @@ class HierarchicalOptionSpace:
         direction = jnp.argmin(dists)
 
         return start_r, start_c, direction
+
+    def select_action_from_observation(
+        self,
+        option_idx: jnp.ndarray,
+        obs: jnp.ndarray,
+        action_mask: jnp.ndarray,
+    ) -> jnp.ndarray:
+        """Ground an option without accessing hidden authoritative state."""
+        own_troops = obs[0]
+        visible_enemy = obs[1] > 0
+        visible_city = obs[2] > 0
+        grid_types = obs[3]
+        visible = obs[4].astype(bool)
+        passable = grid_types != 1
+
+        expand = (own_troops == 0) & passable
+        scout = (~visible) & passable
+        fortify = (own_troops > 0) & ((grid_types == 3) | (grid_types == 4))
+        siege = visible_enemy | visible_city
+        targets = jax.lax.switch(
+            option_idx, (lambda: expand, lambda: scout, lambda: fortify, lambda: siege)
+        )
+        targets = jnp.where(targets.any(), targets, expand)
+        distances = self.compute_shortest_paths(targets, ~passable)
+
+        destination_distances = jnp.stack([
+            jnp.pad(distances[:-1], ((1, 0), (0, 0)), constant_values=1e9),
+            jnp.pad(distances[1:], ((0, 1), (0, 0)), constant_values=1e9),
+            jnp.pad(distances[:, :-1], ((0, 0), (1, 0)), constant_values=1e9),
+            jnp.pad(distances[:, 1:], ((0, 0), (0, 1)), constant_values=1e9),
+        ], axis=-1)
+        legal = action_mask[..., 0]
+        # Prefer progress toward the option target, breaking ties with larger armies.
+        scores = destination_distances - 1e-4 * own_troops[..., None]
+        flat_choice = jnp.argmin(jnp.where(legal, scores, 1e9).reshape(-1))
+        source = flat_choice // 4
+        direction = flat_choice % 4
+        return (source * 4 + direction) * 2  # move-all split

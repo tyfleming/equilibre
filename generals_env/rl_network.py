@@ -1,7 +1,40 @@
 import jax
 import jax.numpy as jnp
 import flax.linen as nn
-from typing import Any, Tuple
+from typing import Any, NamedTuple, Tuple
+
+
+class HierarchicalPolicyLogits(NamedTuple):
+    option: jnp.ndarray      # (..., 4)
+    source: jnp.ndarray      # (..., 4, H*W)
+    direction: jnp.ndarray   # (..., 4, H*W, 4)
+    split: jnp.ndarray       # (..., 4, H*W, 2)
+
+
+def hierarchical_log_probs(
+    policy: HierarchicalPolicyLogits,
+    action_mask: jnp.ndarray,
+) -> jnp.ndarray:
+    """Joint log probabilities for (option, source, direction, split)."""
+    flat_mask = action_mask.reshape(*action_mask.shape[:-4], -1, 4, 2)
+    source_valid = flat_mask.any(axis=(-2, -1))
+    direction_valid = flat_mask.any(axis=-1)
+    source_logits = jnp.where(source_valid[..., None, :], policy.source, -1e9)
+    direction_logits = jnp.where(
+        direction_valid[..., None, :, :], policy.direction, -1e9
+    )
+    split_logits = jnp.where(
+        flat_mask[..., None, :, :, :], policy.split[..., :, :, None, :], -1e9
+    )
+    # Split logits do not depend on direction, but legality does.
+    split_log_probs = jax.nn.log_softmax(split_logits, axis=-1)
+    joint = (
+        jax.nn.log_softmax(policy.option, axis=-1)[..., :, None, None, None]
+        + jax.nn.log_softmax(source_logits, axis=-1)[..., :, :, None, None]
+        + jax.nn.log_softmax(direction_logits, axis=-1)[..., :, :, :, None]
+        + split_log_probs
+    )
+    return joint.reshape(*joint.shape[:-4], -1)
 
 class SpatialAttention(nn.Module):
     """
@@ -193,6 +226,8 @@ class GeneralsRecurrentPolicyValueNet(nn.Module):
     width: int
     features: int = 48
     compute_dtype: Any = jnp.float32
+    attention: str = "axial"
+    num_chance_codes: int = 8
 
     @nn.compact
     def __call__(self, carry_state: jnp.ndarray, obs: jnp.ndarray) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray]]:
@@ -249,44 +284,81 @@ class GeneralsRecurrentPolicyValueNet(nn.Module):
         # Next state
         next_state = (1.0 - update_gate) * carry_state + update_gate * candidate
         
-        # Axial spatial attention on recurrent state
-        attn = SpatialAttention(
-            num_heads=4,
-            qkv_features=self.features,
-            compute_dtype=self.compute_dtype,
-            name="row_attention",
-        )(next_state)
-        attn = attn.swapaxes(-3, -2)
-        attn = SpatialAttention(
-            num_heads=4,
-            qkv_features=self.features,
-            compute_dtype=self.compute_dtype,
-            name="column_attention",
-        )(attn)
-        attn = attn.swapaxes(-3, -2)
-        attn = nn.LayerNorm(dtype=self.compute_dtype)(attn)
-        
-        # Actor Head
-        actor_conv = nn.Conv(
-            features=8,
-            kernel_size=(1, 1),
-            dtype=self.compute_dtype,
-            name="actor_conv",
-        )(attn)
-        logits = actor_conv.reshape(*x.shape[:-3], self.height * self.width * 8)
-        
-        # Critic Head
-        pooled = jnp.mean(attn, axis=(-3, -2))
-        value = nn.Dense(32, dtype=self.compute_dtype)(pooled)
-        value = nn.relu(value)
-        value = nn.Dense(1, dtype=self.compute_dtype, name="critic_dense")(value)
+        logits, value = self.prediction_model(next_state)
         
         if self.is_initializing():
             dummy_option = jnp.zeros(x.shape[:-3], dtype=jnp.int32)
             _ = self.dynamics_model(next_state, dummy_option)
             _ = self.project(next_state)
+            _ = self.predictor(self.project(next_state))
+            _ = self.auxiliary_heads(next_state)
             
-        return next_state, (logits.astype(jnp.float32), value.astype(jnp.float32))
+        return next_state, (logits, value.astype(jnp.float32))
+
+    @nn.compact
+    def prediction_model(
+        self, state: jnp.ndarray
+    ) -> Tuple[HierarchicalPolicyLogits, jnp.ndarray]:
+        """EfficientZero policy/value prediction from a latent state."""
+        if self.attention == "axial":
+            x = SpatialAttention(
+                num_heads=4, qkv_features=self.features,
+                compute_dtype=self.compute_dtype, name="row_attention",
+            )(state)
+            x = SpatialAttention(
+                num_heads=4, qkv_features=self.features,
+                compute_dtype=self.compute_dtype, name="column_attention",
+            )(x.swapaxes(-3, -2)).swapaxes(-3, -2)
+        elif self.attention == "global":
+            batch_shape = state.shape[:-3]
+            tokens = state.reshape(
+                *batch_shape, self.height * self.width, self.features
+            )
+            tokens = SpatialAttention(
+                num_heads=4, qkv_features=self.features,
+                compute_dtype=self.compute_dtype, name="global_attention",
+            )(tokens)
+            x = tokens.reshape(
+                *batch_shape, self.height, self.width, self.features
+            )
+        elif self.attention == "none":
+            x = state
+        else:
+            raise ValueError(f"Unknown attention mode: {self.attention}")
+        x = nn.LayerNorm(dtype=self.compute_dtype, name="prediction_norm")(x)
+        pooled = jnp.mean(x, axis=(-3, -2))
+        option_logits = nn.Dense(
+            4, dtype=self.compute_dtype, name="option_policy"
+        )(pooled)
+        batch_shape = x.shape[:-3]
+        source = nn.Conv(
+            4, (1, 1), dtype=self.compute_dtype, name="source_policy"
+        )(x)
+        source = jnp.moveaxis(source, -1, -3).reshape(
+            *batch_shape, 4, self.height * self.width
+        )
+        direction = nn.Conv(
+            16, (1, 1), dtype=self.compute_dtype, name="direction_policy"
+        )(x).reshape(*batch_shape, self.height, self.width, 4, 4)
+        direction = jnp.moveaxis(direction, -2, -4).reshape(
+            *batch_shape, 4, self.height * self.width, 4
+        )
+        split = nn.Conv(
+            8, (1, 1), dtype=self.compute_dtype, name="split_policy"
+        )(x).reshape(*batch_shape, self.height, self.width, 4, 2)
+        split = jnp.moveaxis(split, -2, -4).reshape(
+            *batch_shape, 4, self.height * self.width, 2
+        )
+        policy_logits = HierarchicalPolicyLogits(
+            option=option_logits.astype(jnp.float32),
+            source=source.astype(jnp.float32),
+            direction=direction.astype(jnp.float32),
+            split=split.astype(jnp.float32),
+        )
+        value = nn.Dense(32, dtype=self.compute_dtype, name="value_hidden")(pooled)
+        value = nn.relu(value)
+        value = nn.Dense(1, dtype=self.compute_dtype, name="critic_dense")(value)
+        return policy_logits, value.astype(jnp.float32)
 
     @nn.compact
     def project(self, state: jnp.ndarray) -> jnp.ndarray:
@@ -300,37 +372,120 @@ class GeneralsRecurrentPolicyValueNet(nn.Module):
         return x
 
     @nn.compact
-    def dynamics_model(self, state: jnp.ndarray, option_idx: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
-        """
-        Dynamics network predicting transition hidden states and reward prefix targets.
-        """
+    def predictor(self, projection: jnp.ndarray) -> jnp.ndarray:
+        """SimSiam predictor providing the required stop-gradient asymmetry."""
+        x = nn.Dense(64, dtype=self.compute_dtype, name="pred_dense1")(projection)
+        x = nn.gelu(x)
+        return nn.Dense(32, dtype=self.compute_dtype, name="pred_dense2")(x)
+
+    @nn.compact
+    def afterstate_model(
+        self, state: jnp.ndarray, action_code: jnp.ndarray
+    ) -> jnp.ndarray:
+        """Apply the learner action before the unknown opponent/environment outcome."""
+        native_action_count = self.height * self.width * 8
+        option_idx = action_code // native_action_count
+        native_action = action_code % native_action_count
+        split_idx = native_action % 2
+        direction_idx = (native_action // 2) % 4
+        source_idx = native_action // 8
         option_oh = jax.nn.one_hot(option_idx, 4)
         option_spatial = jnp.broadcast_to(
             option_oh[..., None, None, :],
             (*state.shape[:-1], 4)
         )
-        joint = jnp.concatenate([state, option_spatial], axis=-1)
+        source_spatial = jax.nn.one_hot(
+            source_idx, self.height * self.width
+        ).reshape(*state.shape[:-3], self.height, self.width, 1)
+        direction_spatial = source_spatial * jax.nn.one_hot(
+            direction_idx, 4
+        )[..., None, None, :]
+        split_spatial = source_spatial * jax.nn.one_hot(
+            split_idx, 2
+        )[..., None, None, :]
+        opponent_context = nn.Dense(
+            16, dtype=self.compute_dtype, name="opponent_context"
+        )(jnp.mean(state, axis=(-3, -2)))
+        opponent_spatial = jnp.broadcast_to(
+            opponent_context[..., None, None, :],
+            (*state.shape[:-1], opponent_context.shape[-1]),
+        )
+        joint = jnp.concatenate(
+            [state, opponent_spatial, option_spatial, source_spatial,
+             direction_spatial, split_spatial],
+            axis=-1,
+        )
         
-        x = nn.Conv(
+        afterstate = nn.Conv(
             features=self.features,
             kernel_size=(3, 3),
             padding="SAME",
-            name="dyn_conv1",
+            name="afterstate_conv",
             dtype=self.compute_dtype
         )(joint)
-        x = nn.gelu(x)
-        
+        return nn.gelu(afterstate)
+
+    @nn.compact
+    def auxiliary_heads(self, state: jnp.ndarray):
+        """Training-only belief and opponent-behavior predictions."""
+        spatial = nn.Conv(
+            3, (1, 1), dtype=self.compute_dtype, name="belief_aux"
+        )(state).astype(jnp.float32)
+        pooled = jnp.mean(state, axis=(-3, -2))
+        opponent_embedding = nn.Dense(
+            16, dtype=self.compute_dtype, name="opponent_embedding"
+        )(pooled)
+        opponent_logits = nn.Dense(
+            4, dtype=self.compute_dtype, name="opponent_option_aux"
+        )(nn.gelu(opponent_embedding)).astype(jnp.float32)
+        return (
+            spatial[..., 0].reshape(*state.shape[:-3], -1),
+            spatial[..., 1],
+            spatial[..., 2],
+            opponent_logits,
+        )
+
+    @nn.compact
+    def chance_model(self, afterstate: jnp.ndarray) -> jnp.ndarray:
+        pooled = jnp.mean(afterstate, axis=(-3, -2))
+        return nn.Dense(
+            self.num_chance_codes,
+            dtype=self.compute_dtype,
+            name="chance_logits",
+        )(pooled).astype(jnp.float32)
+
+    @nn.compact
+    def outcome_model(
+        self, afterstate: jnp.ndarray, chance_code: jnp.ndarray
+    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        chance = jax.nn.one_hot(chance_code, self.num_chance_codes)
+        chance_spatial = jnp.broadcast_to(
+            chance[..., None, None, :],
+            (*afterstate.shape[:-1], self.num_chance_codes),
+        )
         next_state_pred = nn.Conv(
             features=self.features,
             kernel_size=(3, 3),
             padding="SAME",
-            name="dyn_conv2",
+            name="outcome_conv",
             dtype=self.compute_dtype
-        )(x)
-        
+        )(jnp.concatenate([afterstate, chance_spatial], axis=-1))
+        next_state_pred = nn.tanh(next_state_pred)
         pooled = jnp.mean(next_state_pred, axis=(-3, -2))
-        reward_pred = nn.Dense(16, dtype=self.compute_dtype, name="dyn_reward_dense1")(pooled)
+        reward_pred = nn.Dense(
+            16, dtype=self.compute_dtype, name="prefix_dense1"
+        )(pooled)
         reward_pred = nn.gelu(reward_pred)
-        reward_pred = nn.Dense(1, dtype=self.compute_dtype, name="dyn_reward_dense2")(reward_pred)
-        
+        reward_pred = nn.Dense(
+            1, dtype=self.compute_dtype, name="prefix_dense2"
+        )(reward_pred)
         return next_state_pred, reward_pred.squeeze(-1)
+
+    def dynamics_model(
+        self, state: jnp.ndarray, action_code: jnp.ndarray
+    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        """Compatibility path using the most probable stochastic outcome."""
+        afterstate = self.afterstate_model(state, action_code)
+        chance_logits = self.chance_model(afterstate)
+        chance_code = jnp.argmax(chance_logits, axis=-1)
+        return self.outcome_model(afterstate, chance_code)

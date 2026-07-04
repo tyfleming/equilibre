@@ -37,8 +37,11 @@ def test_recurrent_network_thorough():
     carry_state, (logits2, val2) = step_fn(carry_state, obs2)
     
     assert carry_state.shape == (height, width, features)
-    assert logits1.shape == (height * width * 8,)
-    assert logits2.shape == (height * width * 8,)
+    assert logits1.option.shape == (4,)
+    assert logits1.source.shape == (4, height * width)
+    assert logits1.direction.shape == (4, height * width, 4)
+    assert logits1.split.shape == (4, height * width, 2)
+    assert logits2.option.shape == (4,)
 
     # 2. Check Gradient Flow
     # Verify that gradients propagate back through the parameters correctly

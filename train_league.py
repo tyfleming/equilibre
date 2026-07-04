@@ -1,6 +1,8 @@
 import argparse
 import time
 import os
+import glob
+import random
 import jax
 import jax.numpy as jnp
 import flax
@@ -10,6 +12,7 @@ from generals_env.rl_trainer import GeneralsPPOTrainer, TrainState, decode_flat_
 from generals_env.league import LeagueManager
 from generals_env.env import State
 from generals_env.belief_tracker import BeliefState, BeliefTracker
+from generals_env.rl_network import hierarchical_log_probs
 
 def save_params(params, path):
     bytes_data = flax.serialization.to_bytes(params)
@@ -25,100 +28,60 @@ def load_params(template_params, path):
 
 from functools import partial
 
-@partial(jax.jit, static_argnums=(0, 1, 5))
-def _jitted_match(env, net, p0_params, p1_params, key, max_steps=500):
+@partial(jax.jit, static_argnums=(0, 1, 2))
+def _eval_step_fn(env, net, option_space, state, obs, c0, c1, p0_params, p1_params, key):
+    obs0 = obs[0]["observation"]
+    obs1 = obs[1]["observation"]
+    mask0 = obs[0]["action_mask"]
+    mask1 = obs[1]["action_mask"]
+
+    nc0, (logits0, _) = net.apply(p0_params, c0, obs0)
+    nc1, (logits1, _) = net.apply(p1_params, c1, obs1)
+
+    k0, k1, next_key = jax.random.split(key, 3)
+    del option_space
+    composite0 = jax.random.categorical(
+        k0, hierarchical_log_probs(logits0, mask0)
+    )
+    composite1 = jax.random.categorical(
+        k1, hierarchical_log_probs(logits1, mask1)
+    )
+    native_action_count = env.height * env.width * 8
+    act0 = composite0 % native_action_count
+    act1 = composite1 % native_action_count
+
+    env_actions = jnp.stack([
+        decode_flat_action(act0, env.height, env.width),
+        decode_flat_action(act1, env.height, env.width)
+    ], axis=0)
+
+    state_next, obs_next, _, _, _ = env.step(state, env_actions)
+    return state_next, obs_next, nc0, nc1, next_key
+
+def run_evaluation_match_python(trainer, p0_params, p1_params, max_steps, key) -> Tuple[int, int, int, int]:
+    """
+    Simulates a single evaluation match in JAX step-by-step to guarantee zero dummy turns.
+    """
     reset_key, loop_key = jax.random.split(key)
-    state, obs = env.reset(reset_key)
+    state, obs = trainer.env.reset(reset_key)
+
+    c0 = jnp.zeros((trainer.env.height, trainer.env.width, trainer.features))
+    c1 = jnp.zeros((trainer.env.height, trainer.env.width, trainer.features))
     
-    carry0 = jnp.zeros((env.height, env.width, net.features))
-    carry1 = jnp.zeros((env.height, env.width, net.features))
-    
-    def step_fn(carry, _):
-        state, obs, c0, c1, key = carry
-        
-        obs0 = obs[0]["observation"]
-        obs1 = obs[1]["observation"]
-        mask0 = obs[0]["action_mask"]
-        mask1 = obs[1]["action_mask"]
-        
-        next_carry0, (logits0, _) = net.apply(p0_params, c0, obs0)
-        next_carry1, (logits1, _) = net.apply(p1_params, c1, obs1)
-        
-        masked0 = jnp.where(mask0.reshape(-1), logits0, -1e9)
-        masked1 = jnp.where(mask1.reshape(-1), logits1, -1e9)
-        
-        k0, k1, next_key = jax.random.split(key, 3)
-        act0 = jax.random.categorical(k0, masked0)
-        act1 = jax.random.categorical(k1, masked1)
-        
-        env_actions = jnp.stack([
-            decode_flat_action(act0, env.height, env.width),
-            decode_flat_action(act1, env.height, env.width)
-        ], axis=0)
-        
-        state_next, obs_next, _, dones_next, _ = env.step(state, env_actions)
-        
-        # If the game was already done, retain the terminal state and obs
-        is_done = state.dones.any()
-        state_next = jax.tree_util.tree_map(
-            lambda x, y: jnp.where(is_done, x, y),
-            state,
-            state_next
+    step_count = 0
+    # Loop on host but execute compiled step functions to avoid memory buildup and compilation leaks
+    while not state.dones.any() and step_count < max_steps:
+        state, obs, c0, c1, loop_key = _eval_step_fn(
+            trainer.env, trainer.net, trainer.option_space,
+            state, obs, c0, c1, p0_params, p1_params, loop_key
         )
-        obs_next = jax.tree_util.tree_map(
-            lambda x, y: jnp.where(is_done, x, y),
-            obs,
-            obs_next
-        )
-        next_carry0 = jnp.where(is_done, c0, next_carry0)
-        next_carry1 = jnp.where(is_done, c1, next_carry1)
-        
-        return (state_next, obs_next, next_carry0, next_carry1, next_key), None
+        step_count += 1
 
-    (final_state, _, _, _, _), _ = jax.lax.scan(
-        step_fn,
-        (state, obs, carry0, carry1, loop_key),
-        None,
-        length=max_steps
-    )
-    return final_state
-
-
-@partial(jax.jit, static_argnums=(0, 1, 4))
-def _jitted_matches(env, net, p0_params, p1_params, max_steps, keys):
-    """Evaluate a batch of independent matchups in one accelerator call."""
-    return jax.vmap(
-        lambda p0, p1, key: _jitted_match(env, net, p0, p1, key, max_steps)
-    )(p0_params, p1_params, keys)
-
-
-def run_evaluation_matches(trainer, p0_params, p1_params, max_steps, keys):
-    final_states = _jitted_matches(
-        trainer.env, trainer.net, p0_params, p1_params, max_steps, keys
-    )
-    winners = np.asarray(final_states.winner)
-    turns = np.asarray(final_states.turn)
-    p0_troops = np.asarray(jnp.sum(
-        final_states.grid_troops * (final_states.grid_owners == 0),
-        axis=(-2, -1),
-    ))
-    p1_troops = np.asarray(jnp.sum(
-        final_states.grid_troops * (final_states.grid_owners == 1),
-        axis=(-2, -1),
-    ))
-    return list(zip(winners, turns, p0_troops, p1_troops))
-
-def run_evaluation_match(trainer, p0_params, p1_params, max_steps, key) -> Tuple[int, int, int, int]:
-    """
-    Simulates a single evaluation match in JAX.
-    Returns: (winner, turns, p0_troops, p1_troops)
-    """
-    final_state = _jitted_match(trainer.env, trainer.net, p0_params, p1_params, key, max_steps)
-    
-    winner = int(final_state.winner)
-    turns = int(final_state.turn)
-    p0_troops = int(jnp.sum(final_state.grid_troops * (final_state.grid_owners == 0)))
-    p1_troops = int(jnp.sum(final_state.grid_troops * (final_state.grid_owners == 1)))
+    state.winner.block_until_ready()
+    winner = int(state.winner)
+    turns = int(state.turn)
+    p0_troops = int(jnp.sum(state.grid_troops * (state.grid_owners == 0)))
+    p1_troops = int(jnp.sum(state.grid_troops * (state.grid_owners == 1)))
     return winner, turns, p0_troops, p1_troops
 
 def main():
@@ -129,7 +92,7 @@ def main():
     parser.add_argument("--save_interval", type=int, default=20, help="Interval to save checkpoints")
     parser.add_argument("--eval_interval", type=int, default=10, help="Interval to run evaluation duels")
     parser.add_argument("--num_envs", type=int, default=4, help="Number of parallel environments")
-    parser.add_argument("--steps_per_rollout", type=int, default=32, help="PPO rollout step length")
+    parser.add_argument("--steps_per_rollout", type=int, default=32, help="EfficientZero trajectory length")
     parser.add_argument("--batch_size", type=int, default=64, help="SGD batch size")
     parser.add_argument("--mountains", type=int, default=28, help="Number of mountains")
     parser.add_argument("--cities", type=int, default=12, help="Number of neutral cities")
@@ -139,16 +102,31 @@ def main():
     parser.add_argument("--attention", choices=("axial", "global", "none"), default="axial", help="Policy spatial mixer")
     parser.add_argument("--trunk", choices=("residual", "separable", "legacy"), default="residual", help="Convolutional policy trunk")
     parser.add_argument("--features", type=int, default=48, help="Policy trunk channel count")
-    parser.add_argument("--ppo_epochs", type=int, default=3, help="Optimization passes over each rollout")
+    parser.add_argument("--ppo_epochs", type=int, default=3, help="Optimization passes over each trajectory (legacy flag name)")
     parser.add_argument("--precision", choices=("float32", "bfloat16"), default="float32", help="Neural-network compute precision")
-    parser.add_argument("--num_particles", type=int, default=32, help="Number of particles in POMCP search")
-    parser.add_argument("--depth", type=int, default=4, help="Rollout depth of POMCP search")
+    parser.add_argument("--num_simulations", "--num_particles", dest="num_simulations", type=int, default=32, help="Latent PUCT simulations per decision")
+    parser.add_argument("--depth", type=int, default=4, help="Latent model search depth")
+    parser.add_argument("--num_candidates", type=int, default=16, help="Full-action candidates retained per search root")
+    parser.add_argument("--num_chance_codes", type=int, default=8, help="Discrete stochastic outcome codes")
+    parser.add_argument("--search_mode", choices=("standard", "hybrid"), default="standard", help="Vectorized sampled or action/chance beam search")
+    parser.add_argument("--beam_width", type=int, default=4, help="Retained paths per hybrid rollout")
+    parser.add_argument("--action_branches", type=int, default=2, help="Policy actions expanded per hybrid beam state")
+    parser.add_argument("--chance_branches", type=int, default=2, help="Chance outcomes expanded per hybrid action")
     parser.add_argument("--eval_steps", type=int, default=500, help="Max steps for evaluation matches")
+    parser.add_argument("--seed", type=int, default=42, help="League RNG seed")
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True, help="Resume active policy parameters when checkpoints exist")
+    parser.add_argument("--retire_threshold", type=float, default=0.7, help="Exploiter win rate required for retirement")
+    parser.add_argument("--retire_min_games", type=int, default=8, help="Evaluated games required before strength retirement")
+    parser.add_argument("--max_exploiter_steps", type=int, default=500, help="Force exploiter retirement after this many steps (0 disables)")
+    parser.add_argument("--historical_eval_count", type=int, default=4, help="Historical policies sampled per evaluation (-1 means all)")
     
     args = parser.parse_args()
     
     os.makedirs("checkpoints", exist_ok=True)
     league = LeagueManager("league_stats.json")
+    league.register_agent("MainAgent", "main")
+    league.register_agent("MainExploiter", "main_exploiter", parent="MainAgent")
+    league.register_agent("LeagueExploiter", "league_exploiter", parent="MainAgent")
     
     print("=" * 60)
     print("STARTING ALPHASTAR LEAGUE TRAINING PIPELINE")
@@ -173,20 +151,48 @@ def main():
         features=args.features,
         ppo_epochs=args.ppo_epochs,
         precision=args.precision,
-        num_particles=args.num_particles,
+        num_particles=args.num_simulations,
         depth=args.depth,
+        num_candidates=args.num_candidates,
+        num_chance_codes=args.num_chance_codes,
+        search_mode=args.search_mode,
+        beam_width=args.beam_width,
+        action_branches=args.action_branches,
+        chance_branches=args.chance_branches,
+        learner_player_only=True,
     )
     
     # Initialize rng keys
-    rng_key = jax.random.PRNGKey(42)
+    rng_key = jax.random.PRNGKey(args.seed)
+    league_rng = random.Random(args.seed)
     init_key, env_key, loop_key = jax.random.split(rng_key, 3)
     
     # Initialize parameters for the three active agents
     print("Initializing parameters...")
     k0, k1, k2, init_key = jax.random.split(init_key, 4)
     main_state = trainer.init_train_state(k0)
-    exploiter_state = trainer.init_train_state(k1)
-    league_state = trainer.init_train_state(k2)
+    if args.resume and os.path.exists("checkpoints/MainAgent.params"):
+        main_state = main_state._replace(
+            params=load_params(main_state.params, "checkpoints/MainAgent.params")
+        )
+
+    def branch_from_main(key, checkpoint_path):
+        state = trainer.init_train_state(key)
+        params = main_state.params
+        if args.resume and os.path.exists(checkpoint_path):
+            params = load_params(state.params, checkpoint_path)
+        return TrainState(
+            params=params,
+            opt_state=trainer.tx.init(params),
+            step=0,
+        )
+
+    exploiter_state = branch_from_main(
+        k1, "checkpoints/MainExploiter.params"
+    )
+    league_state = branch_from_main(
+        k2, "checkpoints/LeagueExploiter.params"
+    )
     
     # Vectorized environments for active agents
     vmap_reset = jax.vmap(trainer.env.reset)
@@ -201,6 +207,9 @@ def main():
     )
     tree_index = lambda tree, index: jax.tree_util.tree_map(
         lambda x: x[index], tree
+    )
+    tree_set = lambda tree, index, value: jax.tree_util.tree_map(
+        lambda array, item: array.at[index].set(item), tree, value
     )
     population_state = stack_tree(main_state, exploiter_state, league_state)
     population_env_states = stack_tree(
@@ -232,25 +241,133 @@ def main():
     
     # Define past checkpoints pool
     checkpoint_pool = []
+    historical_params = {}
+    checkpoint_patterns = [
+        "checkpoints/MainAgent_v*.params",
+        "checkpoints/MainExploiter_v*.params",
+        "checkpoints/LeagueExploiter_v*.params",
+    ]
+    checkpoint_paths = sorted({
+        path for pattern in checkpoint_patterns for path in glob.glob(pattern)
+    })
+    for checkpoint_path in checkpoint_paths:
+        checkpoint_name = os.path.splitext(os.path.basename(checkpoint_path))[0]
+        try:
+            historical_params[checkpoint_name] = load_params(
+                main_state.params, checkpoint_path
+            )
+            checkpoint_pool.append(checkpoint_name)
+            league.register_checkpoint(
+                checkpoint_name,
+                elo_init=league.get_elo(checkpoint_name.split("_v")[0]),
+                parent=checkpoint_name.split("_v")[0],
+            )
+        except Exception as exc:
+            print(f"Skipping incompatible checkpoint {checkpoint_path}: {exc}")
+    if not checkpoint_pool:
+        checkpoint_name = "MainAgent_v0"
+        checkpoint_path = f"checkpoints/{checkpoint_name}.params"
+        frozen_params = jax.device_get(main_state.params)
+        save_params(frozen_params, checkpoint_path)
+        historical_params[checkpoint_name] = frozen_params
+        checkpoint_pool.append(checkpoint_name)
+        league.register_checkpoint(
+            checkpoint_name, elo_init=league.get_elo("MainAgent")
+        )
     
     print("Compiling training steps (first rollout compilation)...")
     step_key, loop_key = jax.random.split(loop_key)
     population_keys = jax.random.split(step_key, 3)
-    # Run once to compile
-    population_state, population_env_states, population_env_obses, population_carry_states, population_beliefs, _, _ = population_train_step(
+    initial_opponents = stack_tree(
+        main_state.params, main_state.params, main_state.params
+    )
+    # Compile without consuming a rollout or applying a hidden optimizer step.
+    population_train_step = population_train_step.lower(
         population_state,
         population_env_states,
         population_env_obses,
         population_carry_states,
         population_beliefs,
         population_keys,
-    )
-    jax.block_until_ready(population_state)
+        initial_opponents,
+    ).compile()
     print("Compilation complete!")
     print("-" * 60)
 
+    def retire_and_reset(index, name, state, reason, step):
+        nonlocal population_state, population_env_states
+        nonlocal population_env_obses, population_carry_states
+        nonlocal population_beliefs, loop_key
+
+        generation = league.stats["agents"][name]["generation"]
+        snapshot_name = f"{name}_v{generation}_{step}"
+        snapshot_path = f"checkpoints/{snapshot_name}.params"
+        frozen_params = jax.device_get(state.params)
+        save_params(frozen_params, snapshot_path)
+        historical_params[snapshot_name] = frozen_params
+        checkpoint_pool.append(snapshot_name)
+        league.retire_agent(name, snapshot_name, step, reason)
+
+        current_main = tree_index(population_state, 0)
+        reset_state = TrainState(
+            params=current_main.params,
+            opt_state=trainer.tx.init(current_main.params),
+            step=0,
+        )
+        population_state = tree_set(population_state, index, reset_state)
+
+        reset_key, loop_key = jax.random.split(loop_key)
+        reset_env_states, reset_env_obses = vmap_reset(
+            jax.random.split(reset_key, args.num_envs)
+        )
+        population_env_states = tree_set(
+            population_env_states, index, reset_env_states
+        )
+        population_env_obses = tree_set(
+            population_env_obses, index, reset_env_obses
+        )
+        population_carry_states = population_carry_states.at[index].set(0)
+        population_beliefs = tree_set(
+            population_beliefs, index, single_beliefs
+        )
+        print(
+            f"  Retired {name} as {snapshot_name}; reset from MainAgent "
+            f"({reason})."
+        )
+
     # Start loop
     for step in range(1, args.steps + 1):
+        main_state = tree_index(population_state, 0)
+        exploiter_state = tree_index(population_state, 1)
+        league_state = tree_index(population_state, 2)
+        active_params = {
+            "MainAgent": main_state.params,
+            "MainExploiter": exploiter_state.params,
+            "LeagueExploiter": league_state.params,
+        }
+        all_params = {**active_params, **historical_params}
+
+        main_candidates = [
+            "MainAgent", "MainExploiter", "LeagueExploiter", *checkpoint_pool
+        ]
+        main_opponent = league.sample_pfsp(
+            "MainAgent", main_candidates, league_rng
+        )
+        exploiter_opponent = "MainAgent"
+        league_candidates = checkpoint_pool or ["MainAgent"]
+        league_opponent = league.sample_pfsp(
+            "LeagueExploiter", league_candidates, league_rng
+        )
+        opponent_names_for_training = [
+            main_opponent, exploiter_opponent, league_opponent
+        ]
+        population_opponent_params = stack_tree(*[
+            all_params[name] for name in opponent_names_for_training
+        ])
+
+        # Opponent parameters can change between rollouts, so their recurrent
+        # state must not leak across different policies.
+        population_carry_states = population_carry_states.at[:, :, 1].set(0)
         step_key, loop_key = jax.random.split(loop_key)
         population_keys = jax.random.split(step_key, 3)
         population_state, population_env_states, population_env_obses, population_carry_states, population_beliefs, losses, rewards = population_train_step(
@@ -260,6 +377,7 @@ def main():
             population_carry_states,
             population_beliefs,
             population_keys,
+            population_opponent_params,
         )
         loss_m, loss_e, loss_l = losses
         rew_m, rew_e, rew_l = rewards
@@ -275,6 +393,11 @@ def main():
                 f"Exp Loss: {float(loss_e):6.3f} | "
                 f"League Loss: {float(loss_l):6.3f}"
             )
+            print(
+                "  Training opponents: "
+                f"Main->{main_opponent}, MainExploiter->{exploiter_opponent}, "
+                f"LeagueExploiter->{league_opponent}"
+            )
             
         # 4. Periodically run ELO evaluation duels
         if step % args.eval_interval == 0:
@@ -283,43 +406,77 @@ def main():
             league_state = tree_index(population_state, 2)
             print(f"\n--- Running League ELO Evaluation Duels (Step {step}) ---")
             eval_key, loop_key = jax.random.split(loop_key)
-
-            opponent_names = ["MainExploiter", "LeagueExploiter"]
-            opponent_params = [exploiter_state.params, league_state.params]
-            if checkpoint_pool:
-                ckpt_name = checkpoint_pool[np.random.choice(len(checkpoint_pool))]
-                ckpt_path = f"checkpoints/{ckpt_name}.params"
-                ckpt_params = load_params(main_state.params, ckpt_path)
-                opponent_names.append(ckpt_name)
-                opponent_params.append(ckpt_params)
-
-            batched_p0 = jax.tree_util.tree_map(
-                lambda x: jnp.broadcast_to(
-                    x, (len(opponent_params), *x.shape)
-                ),
-                main_state.params,
+            active_names = [
+                "MainAgent", "MainExploiter", "LeagueExploiter"
+            ]
+            evaluation_params = {
+                "MainAgent": main_state.params,
+                "MainExploiter": exploiter_state.params,
+                "LeagueExploiter": league_state.params,
+                **historical_params,
+            }
+            schedule = league.build_evaluation_schedule(
+                active_names,
+                checkpoint_pool,
+                league_rng,
+                max_historical=args.historical_eval_count,
             )
-            batched_p1 = jax.tree_util.tree_map(
-                lambda *xs: jnp.stack(xs), *opponent_params
-            )
-            match_results = run_evaluation_matches(
-                trainer,
-                batched_p0,
-                batched_p1,
-                args.eval_steps,
-                jax.random.split(eval_key, len(opponent_params)),
-            )
-            for opponent_name, result in zip(opponent_names, match_results):
-                w, t, p0_t, p1_t = map(int, result)
-                score0 = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
-                league.update_elos("MainAgent", opponent_name, score0, step=step)
+            eval_keys = iter(jax.random.split(
+                eval_key, 2 * len(schedule)
+            ))
+            for left_name, right_name in schedule:
+                left_params = evaluation_params[left_name]
+                right_params = evaluation_params[right_name]
+                first = run_evaluation_match_python(
+                    trainer, left_params, right_params,
+                    args.eval_steps, next(eval_keys)
+                )
+                second = run_evaluation_match_python(
+                    trainer, right_params, left_params,
+                    args.eval_steps, next(eval_keys)
+                )
+                w, t, p0_t, p1_t = map(int, first)
+                left_score_first = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
+                w2, t2, right_t, left_t = map(int, second)
+                right_score_second = (
+                    1.0 if w2 == 0 else (0.0 if w2 == 1 else 0.5)
+                )
+                left_score = 0.5 * (
+                    left_score_first + (1.0 - right_score_second)
+                )
+                league.update_elos(
+                    left_name, right_name, left_score, step=step
+                )
                 league.log_match(
-                    "MainAgent", opponent_name, w, t, p0_t, p1_t
+                    left_name, right_name, w, t, p0_t, p1_t
+                )
+                league.log_match(
+                    right_name, left_name, w2, t2, right_t, left_t
                 )
                 print(
-                    f"  MainAgent vs {opponent_name}: Winner P{w} in {t} turns. "
-                    f"ELOs: MainAgent={league.get_elo('MainAgent')}, "
-                    f"{opponent_name}={league.get_elo(opponent_name)}"
+                    f"  {left_name} vs {right_name}: two-seat score "
+                    f"{left_score:.2f}"
+                )
+
+            retire_main_exp, main_exp_reason = league.retirement_decision(
+                "MainExploiter", ["MainAgent"], args.retire_threshold,
+                args.retire_min_games, step, args.max_exploiter_steps
+            )
+            if retire_main_exp:
+                retire_and_reset(
+                    1, "MainExploiter", exploiter_state,
+                    main_exp_reason, step
+                )
+
+            retire_league_exp, league_exp_reason = league.retirement_decision(
+                "LeagueExploiter", checkpoint_pool,
+                args.retire_threshold, args.retire_min_games,
+                step, args.max_exploiter_steps
+            )
+            if retire_league_exp:
+                retire_and_reset(
+                    2, "LeagueExploiter", league_state,
+                    league_exp_reason, step
                 )
             print("-" * 60)
 
@@ -333,8 +490,16 @@ def main():
             save_params(main_state.params, ckpt_path)
             
             # Save ELO init standing in JSON
-            league.register_checkpoint(ckpt_name, elo_init=league.get_elo("MainAgent"))
-            checkpoint_pool.append(ckpt_name)
+            league.register_checkpoint(
+                ckpt_name,
+                elo_init=league.get_elo("MainAgent"),
+                parent="MainAgent",
+                role="main",
+                step=step,
+            )
+            if ckpt_name not in checkpoint_pool:
+                checkpoint_pool.append(ckpt_name)
+            historical_params[ckpt_name] = jax.device_get(main_state.params)
             
             # Save current active model params
             save_params(main_state.params, "checkpoints/MainAgent.params")
@@ -344,7 +509,11 @@ def main():
 
     # Save final parameters
     main_state = tree_index(population_state, 0)
+    exploiter_state = tree_index(population_state, 1)
+    league_state = tree_index(population_state, 2)
     save_params(main_state.params, "checkpoints/MainAgent.params")
+    save_params(exploiter_state.params, "checkpoints/MainExploiter.params")
+    save_params(league_state.params, "checkpoints/LeagueExploiter.params")
     print("\nAlphaStar League Training Completed successfully!")
 
 if __name__ == "__main__":

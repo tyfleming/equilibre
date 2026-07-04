@@ -5,7 +5,10 @@ import optax
 import numpy as np
 from typing import NamedTuple, Tuple, Dict, Any, Optional
 from generals_env.env import JaxGeneralsEnv, State
-from generals_env.rl_network import GeneralsRecurrentPolicyValueNet
+from generals_env.rl_network import (
+    GeneralsRecurrentPolicyValueNet,
+    hierarchical_log_probs,
+)
 from generals_env.belief_tracker import BeliefState, BeliefTracker
 from generals_env.hierarchical_actions import HierarchicalOptionSpace
 
@@ -16,10 +19,16 @@ class Transition(NamedTuple):
     rewards: jnp.ndarray      # (2,)
     dones: jnp.ndarray        # (2,)
     action_masks: jnp.ndarray  # (2, H*W*4), split validity is duplicated
-    search_actions: jnp.ndarray # (2,) target action chosen by POMCP search
+    search_actions: jnp.ndarray # (2,) composite action chosen by latent search
+    search_candidates: jnp.ndarray # (2, K) sparse composite action codes
+    search_policy: jnp.ndarray  # (2, K) EfficientZero visit distribution
     search_values: jnp.ndarray  # (2,) target value chosen by POMCP search
     carry_states: jnp.ndarray   # (2, H, W, features)
     options: jnp.ndarray        # (2,) chosen options
+    enemy_general_targets: jnp.ndarray # (2, H*W), training only
+    enemy_troop_targets: jnp.ndarray # (2, H, W), training only
+    enemy_owner_targets: jnp.ndarray # (2, H, W), training only
+    opponent_option_targets: jnp.ndarray # (2,), training only
 
 class TrainState(NamedTuple):
     params: Any
@@ -98,6 +107,15 @@ class GeneralsPPOTrainer:
         precision: str = "float32",
         num_particles: int = 32,
         depth: int = 4,
+        learner_player_only: bool = False,
+        td_steps: int = 5,
+        unroll_steps: int = 5,
+        num_candidates: int = 16,
+        num_chance_codes: int = 8,
+        search_mode: str = "standard",
+        beam_width: int = 4,
+        action_branches: int = 2,
+        chance_branches: int = 2,
     ):
         self.height = height
         self.width = width
@@ -116,11 +134,24 @@ class GeneralsPPOTrainer:
         self.offensive_shaping_coef = offensive_shaping_coef
         self.axis_name = axis_name
         self.features = features
+        self.learner_player_only = learner_player_only
+        self.td_steps = td_steps
+        self.unroll_steps = unroll_steps
+        self.num_candidates = num_candidates
+        self.num_chance_codes = num_chance_codes
+        self.search_mode = search_mode
+        self.beam_width = beam_width
+        self.action_branches = action_branches
+        self.chance_branches = chance_branches
         self.option_space = HierarchicalOptionSpace(height, width)
-        
+
         # Safety checks
         flat_size = num_envs * steps_per_rollout
         assert batch_size <= flat_size, f"Batch size ({batch_size}) cannot be larger than total rollout size ({flat_size} = num_envs * steps_per_rollout)"
+        if search_mode not in ("standard", "hybrid"):
+            raise ValueError(f"Unknown search mode: {search_mode}")
+        if min(beam_width, action_branches, chance_branches) < 1:
+            raise ValueError("Hybrid beam and branch widths must be positive")
         
         self.env = JaxGeneralsEnv(
             height=height,
@@ -134,6 +165,8 @@ class GeneralsPPOTrainer:
             width=width,
             features=features,
             compute_dtype=compute_dtype,
+            attention=attention,
+            num_chance_codes=num_chance_codes,
         )
         self.tx = optax.chain(
             optax.clip_by_global_norm(0.5),
@@ -158,11 +191,13 @@ class GeneralsPPOTrainer:
         """
         Fallback action selection wrapper for recurrent networks.
         """
-        next_carry, (logits, values) = self.net.apply(params, carry_states, obs)
-        flat_mask = action_mask.reshape(2, -1)
-        masked_logits = jnp.where(flat_mask, logits, -1e9)
-        sample_keys = jax.random.split(key, masked_logits.shape[0])
-        actions = jax.vmap(jax.random.categorical)(sample_keys, masked_logits)
+        next_carry, (policy, values) = self.net.apply(
+            params, carry_states, obs
+        )
+        log_probs = hierarchical_log_probs(policy, action_mask)
+        sample_keys = jax.random.split(key, log_probs.shape[0])
+        composite = jax.vmap(jax.random.categorical)(sample_keys, log_probs)
+        actions = composite % (self.height * self.width * 8)
         return next_carry, actions, values.squeeze(-1)
 
     def play_env_step(
@@ -172,44 +207,88 @@ class GeneralsPPOTrainer:
         carry_states: jnp.ndarray,
         params: Any,
         belief: BeliefState,
-        key: jax.random.PRNGKey
+        key: jax.random.PRNGKey,
+        opponent_params: Optional[Any] = None,
     ) -> Tuple[State, Dict[int, Dict[str, jnp.ndarray]], jnp.ndarray, BeliefState, Transition]:
         """
-        Takes one step in the environment using POMCP search lookahead and recurrent network.
+        Takes one step using EfficientZero latent search and recurrent representation.
         """
         obs_stack = jnp.stack([obs_dict[0]["observation"], obs_dict[1]["observation"]], axis=0) # (2, 5, H, W)
         mask_stack = jnp.stack([obs_dict[0]["action_mask"], obs_dict[1]["action_mask"]], axis=0) # (2, H, W, 4, 2)
         
         # 1. Update carry state and get actor-critic outputs
-        next_carry_states, (logits, values) = self.net.apply(params, carry_states, obs_stack)
-        
-        # 2. Run POMCP search in parallel for both players
-        search_key, opt_key = jax.random.split(key)
-        opt_keys = jax.random.split(opt_key, 2)
-        from generals_env.mcts_pomcp import POMCPSearch
-        search_engine = POMCPSearch(self.env, self.net, self.option_space)
-        
-        def run_search(p_idx):
-            p_belief = BeliefState(
-                enemy_general_prob=belief.enemy_general_prob[p_idx],
-                neutral_city_prob=belief.neutral_city_prob[p_idx],
-                enemy_troop_estimate=belief.enemy_troop_estimate[p_idx]
+        if opponent_params is None:
+            next_carry_states, (logits, values) = self.net.apply(
+                params, carry_states, obs_stack
             )
-            return search_engine.search(opt_keys[p_idx], state, obs_stack[p_idx], mask_stack[p_idx], params, p_belief, p_idx, K=self.num_particles, depth=self.depth)
-            
-        best_options = jax.vmap(run_search)(jnp.arange(2))
-        
-        # 3. Translate options to low-level target actions
-        r0, c0, d0 = self.option_space.select_action_for_option(best_options[0], state, 0)
-        u0 = (r0 * self.width + c0) * 8 + d0 * 2
-        
-        r1, c1, d1 = self.option_space.select_action_for_option(best_options[1], state, 1)
-        u1 = (r1 * self.width + c1) * 8 + d1 * 2
-        
-        search_actions = jnp.stack([u0, u1])
-        search_values = values.squeeze(-1) # network value serves as baseline target
-        
-        env_actions = decode_flat_action(search_actions, self.height, self.width)
+        else:
+            next_carry0, (logits0, value0) = self.net.apply(
+                params, carry_states[0], obs_stack[0]
+            )
+            next_carry1, (logits1, value1) = self.net.apply(
+                opponent_params, carry_states[1], obs_stack[1]
+            )
+            next_carry_states = jnp.stack([next_carry0, next_carry1])
+            logits = jax.tree_util.tree_map(
+                lambda left, right: jnp.stack([left, right]), logits0, logits1
+            )
+            values = jnp.stack([value0, value1])
+
+        # 2. EfficientZero search operates entirely in learned latent space.
+        search_key, action_key = jax.random.split(key)
+        search_keys = jax.random.split(search_key, 2)
+        action_keys = jax.random.split(action_key, 2)
+        from generals_env.efficientzero_search import EfficientZeroSearch
+        search_engine = EfficientZeroSearch(self.net, discount=self.gamma)
+        effective_opponent_params = params if opponent_params is None else opponent_params
+
+        candidates0, policy0, search_value0 = search_engine.search(
+            params, next_carry_states[0], jax.tree_util.tree_map(lambda x: x[0], logits),
+            values[0], mask_stack[0], search_keys[0],
+            self.num_particles, self.depth, self.num_candidates
+            , search_mode=self.search_mode, beam_width=self.beam_width,
+            action_branches=self.action_branches,
+            chance_branches=self.chance_branches
+        )
+        candidates1, policy1, search_value1 = search_engine.search(
+            effective_opponent_params, next_carry_states[1],
+            jax.tree_util.tree_map(lambda x: x[1], logits),
+            values[1], mask_stack[1], search_keys[1],
+            self.num_particles, self.depth, self.num_candidates
+            , search_mode=self.search_mode, beam_width=self.beam_width,
+            action_branches=self.action_branches,
+            chance_branches=self.chance_branches
+        )
+        search_candidates = jnp.stack([candidates0, candidates1])
+        search_policy = jnp.stack([policy0, policy1])
+        search_values = jnp.stack([search_value0, search_value1])
+        candidate_indices = jax.vmap(jax.random.categorical)(
+            action_keys, jnp.log(search_policy + 1e-8)
+        )
+        composite_actions = jnp.take_along_axis(
+            search_candidates, candidate_indices[:, None], axis=-1
+        ).squeeze(-1)
+        low_actions = composite_actions % (self.height * self.width * 8)
+        env_actions = decode_flat_action(low_actions, self.height, self.width)
+
+        # Privileged labels are recorded for auxiliary representation learning
+        # only. They never enter representation, prediction, or search.
+        enemy_ids = jnp.array([1, 0], dtype=state.grid_owners.dtype)
+        enemy_owner_targets = (
+            state.grid_owners[None] == enemy_ids[:, None, None]
+        ).astype(jnp.float32)
+        enemy_troop_targets = (
+            enemy_owner_targets * state.grid_troops[None]
+        ).astype(jnp.float32)
+        enemy_general_targets = jnp.stack([
+            (state.grid_types == 4).reshape(-1),
+            (state.grid_types == 3).reshape(-1),
+        ]).astype(jnp.float32)
+        enemy_general_targets /= jnp.maximum(
+            enemy_general_targets.sum(axis=-1, keepdims=True), 1.0
+        )
+        strategic_options = composite_actions // (self.height * self.width * 8)
+        opponent_option_targets = strategic_options[::-1]
         
         # 4. Step environment
         state_next, obs_next, rewards, dones, info = self.env.step(state, env_actions)
@@ -220,8 +299,12 @@ class GeneralsPPOTrainer:
             potentials_after = compute_shaping_potentials(state_next, self.height, self.width)
             shaped_rewards = (
                 rewards
-                + self.reward_shaping_coef * (potentials_after[0] - potentials_before[0])
-                + self.offensive_shaping_coef * (potentials_after[1] - potentials_before[1])
+                + self.reward_shaping_coef * (
+                    self.gamma * potentials_after[0] - potentials_before[0]
+                )
+                + self.offensive_shaping_coef * (
+                    self.gamma * potentials_after[1] - potentials_before[1]
+                )
             )
         else:
             shaped_rewards = rewards
@@ -229,13 +312,20 @@ class GeneralsPPOTrainer:
         # 5. Update belief state tracker for both players
         tracker = BeliefTracker(self.height, self.width)
         
-        vis_stack = jnp.stack([obs_dict[0]["action_mask"][:, :, 0, 0], obs_dict[1]["action_mask"][:, :, 0, 0]])
-        obs_types_stack = jnp.stack([obs_dict[0]["observation"][3].astype(jnp.int8), obs_dict[1]["observation"][3].astype(jnp.int8)])
-        obs_owners_stack = jnp.stack([obs_dict[0]["observation"][4].astype(jnp.int8) - 1, obs_dict[1]["observation"][4].astype(jnp.int8) - 1])
-        obs_troops_stack = jnp.stack([
-            obs_dict[0]["observation"][0] + obs_dict[0]["observation"][1],
-            obs_dict[1]["observation"][0] + obs_dict[1]["observation"][1]
+        next_obs_stack = jnp.stack([
+            obs_next[0]["observation"], obs_next[1]["observation"]
         ])
+        vis_stack = next_obs_stack[:, 4].astype(bool)
+        obs_types_stack = next_obs_stack[:, 3].astype(jnp.int8)
+        player_ids = jnp.arange(2, dtype=jnp.int8)[:, None, None]
+        own_visible = next_obs_stack[:, 0] > 0
+        enemy_visible = next_obs_stack[:, 1] > 0
+        obs_owners_stack = jnp.where(
+            own_visible,
+            player_ids,
+            jnp.where(enemy_visible, 1 - player_ids, -1),
+        ).astype(jnp.int8)
+        obs_troops_stack = jnp.sum(next_obs_stack[:, :3], axis=1)
 
         def update_belief_p(p_idx):
             p_belief = BeliefState(
@@ -258,18 +348,38 @@ class GeneralsPPOTrainer:
             lambda _: (state_next, obs_next),
             search_key,
         )
+        episode_done = dones.any()
+        next_carry_states = jnp.where(
+            episode_done, jnp.zeros_like(next_carry_states), next_carry_states
+        )
+        initial_belief = tracker.init_belief()
+        next_beliefs = jax.tree_util.tree_map(
+            lambda current, initial: jnp.where(
+                episode_done,
+                jnp.broadcast_to(initial, current.shape),
+                current,
+            ),
+            next_beliefs,
+            initial_belief,
+        )
         
         transition = Transition(
             obs=obs_stack,
-            actions=search_actions,
+            actions=low_actions,
             values=values.squeeze(-1),
             rewards=shaped_rewards,
             dones=dones,
             action_masks=mask_stack[..., 0].reshape(2, -1),
-            search_actions=search_actions,
+            search_actions=composite_actions,
+            search_candidates=search_candidates,
+            search_policy=search_policy,
             search_values=search_values,
             carry_states=carry_states,
-            options=best_options
+            options=composite_actions,
+            enemy_general_targets=enemy_general_targets,
+            enemy_troop_targets=enemy_troop_targets,
+            enemy_owner_targets=enemy_owner_targets,
+            opponent_option_targets=opponent_option_targets,
         )
         
         return state_next, obs_next, next_carry_states, next_beliefs, transition
@@ -305,6 +415,8 @@ class GeneralsPPOTrainer:
         carry_states: jnp.ndarray,      # (B, P, H, W, features)
         obs: jnp.ndarray,               # (B, P, 5, H, W)
         search_actions: jnp.ndarray,    # (B, P)
+        search_candidates: jnp.ndarray, # (B, P, K)
+        search_policy: jnp.ndarray,     # (B, P, K)
         search_values: jnp.ndarray,     # (B, P)
         action_masks: jnp.ndarray,      # (B, P, H, W, 4, 2)
         options: jnp.ndarray,           # (B, P)
@@ -312,9 +424,21 @@ class GeneralsPPOTrainer:
         next_carry_states: jnp.ndarray  # (B, P, H, W, features)
     ) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]]:
         """
-        BSV-EZ Hybrid Loss (SimSiam Representation + Value Prefix + MuZero Targets).
+        EfficientZero policy, value-prefix, value, and consistency losses.
         """
         B, P, C, H, W = obs.shape
+        if self.learner_player_only:
+            obs = obs[:, :1]
+            carry_states = carry_states[:, :1]
+            search_actions = search_actions[:, :1]
+            search_candidates = search_candidates[:, :1]
+            search_policy = search_policy[:, :1]
+            search_values = search_values[:, :1]
+            action_masks = action_masks[:, :1]
+            options = options[:, :1]
+            rewards = rewards[:, :1]
+            next_carry_states = next_carry_states[:, :1]
+            P = 1
         flat_obs = obs.reshape(B * P, C, H, W)
         
         # carry_states has shape (B, P, H, W, features)
@@ -322,27 +446,26 @@ class GeneralsPPOTrainer:
         flat_carry = carry_states.reshape(B * P, H, W, features)
         
         # Forward pass on recurrent network
-        _, (logits, values) = self.net.apply(params, flat_carry, flat_obs)
-        logits = logits.reshape(B, P, -1)
+        latent_states, (policy_logits, values) = self.net.apply(
+            params, flat_carry, flat_obs
+        )
         values = values.reshape(B, P)
         
-        # Mask and evaluate log probs
-        direction_masks = action_masks.reshape(B, P, -1)
-        flat_masks = jnp.broadcast_to(
-            direction_masks[..., None],
-            (*direction_masks.shape, 2),
-        ).reshape(B, P, -1)
-        masked_logits = jnp.where(flat_masks, logits, -1e9)
-        log_probs = jax.nn.log_softmax(masked_logits, axis=-1)
-        
-        # 1. Policy Loss: Cross Entropy with respect to search actions
-        policy_loss = -jnp.take_along_axis(log_probs, search_actions[:, :, None], axis=-1).squeeze(-1)
-        
-        # Avoid gradient explosions by masking out steps where the search target was invalid (e.g. startup/no-troops)
-        target_valid = jnp.take_along_axis(flat_masks, search_actions[:, :, None], axis=-1).squeeze(-1)
-        policy_loss = jnp.where(target_valid, policy_loss, 0.0)
-        num_valid = jnp.maximum(jnp.sum(target_valid), 1.0)
-        pi_loss = jnp.sum(policy_loss) / num_valid
+        # 1. Distill the complete MCTS visit distribution, not one argmax move.
+        full_masks = jnp.broadcast_to(
+            action_masks.reshape(B, P, -1)[..., None],
+            (B, P, self.height * self.width * 4, 2),
+        ).reshape(B, P, self.height, self.width, 4, 2)
+        policy_logits = jax.tree_util.tree_map(
+            lambda x: x.reshape(B, P, *x.shape[1:]), policy_logits
+        )
+        joint_log_probs = hierarchical_log_probs(policy_logits, full_masks)
+        candidate_log_probs = jnp.take_along_axis(
+            joint_log_probs, search_candidates, axis=-1
+        )
+        pi_loss = -jnp.sum(
+            search_policy * candidate_log_probs, axis=-1
+        ).mean()
         
         # 2. Value Loss: MSE with respect to search values
         vf_loss = 0.5 * jnp.square(values - search_values).mean()
@@ -351,7 +474,7 @@ class GeneralsPPOTrainer:
         flat_options = options.reshape(-1)
         pred_next_carry, pred_rewards = self.net.apply(
             params,
-            flat_carry,
+            latent_states,
             flat_options,
             method=self.net.dynamics_model
         )
@@ -362,6 +485,9 @@ class GeneralsPPOTrainer:
             params,
             pred_next_carry,
             method=self.net.project
+        )
+        proj_pred = self.net.apply(
+            params, proj_pred, method=self.net.predictor
         )
         
         # Project actual next carry states (stop-gradient to prevent representation collapse)
@@ -387,6 +513,181 @@ class GeneralsPPOTrainer:
         total_loss = pi_loss + self.vf_coef * vf_loss + 0.1 * rep_loss + 0.1 * prefix_loss
         return total_loss, (pi_loss, vf_loss, rep_loss, prefix_loss)
 
+    def sequence_loss_fn(
+        self,
+        params: Any,
+        initial_carry: jnp.ndarray,
+        obs: jnp.ndarray,
+        dones: jnp.ndarray,
+        action_masks: jnp.ndarray,
+        search_candidates: jnp.ndarray,
+        search_policy: jnp.ndarray,
+        search_values: jnp.ndarray,
+        options: jnp.ndarray,
+        rewards: jnp.ndarray,
+        enemy_general_targets: Optional[jnp.ndarray] = None,
+        enemy_troop_targets: Optional[jnp.ndarray] = None,
+        enemy_owner_targets: Optional[jnp.ndarray] = None,
+        opponent_option_targets: Optional[jnp.ndarray] = None,
+    ):
+        """EfficientZero loss over recurrent trajectory unrolls."""
+        if self.learner_player_only:
+            initial_carry = initial_carry[:, :1]
+            obs = obs[:, :, :1]
+            dones = dones[:, :, :1]
+            action_masks = action_masks[:, :, :1]
+            search_candidates = search_candidates[:, :, :1]
+            search_policy = search_policy[:, :, :1]
+            search_values = search_values[:, :, :1]
+            options = options[:, :, :1]
+            rewards = rewards[:, :, :1]
+            if enemy_general_targets is not None:
+                enemy_general_targets = enemy_general_targets[:, :, :1]
+                enemy_troop_targets = enemy_troop_targets[:, :, :1]
+                enemy_owner_targets = enemy_owner_targets[:, :, :1]
+                opponent_option_targets = opponent_option_targets[:, :, :1]
+
+        def representation_step(carry, inputs):
+            observation, done = inputs
+            latent, (policy_logits, value) = self.net.apply(
+                params, carry, observation
+            )
+            next_carry = jnp.where(
+                done[..., None, None, None], jnp.zeros_like(latent), latent
+            )
+            return next_carry, (latent, policy_logits, value.squeeze(-1))
+
+        _, (latents_t, policy_t, values_t) = jax.lax.scan(
+            representation_step,
+            initial_carry,
+            (obs.swapaxes(0, 1), dones.swapaxes(0, 1)),
+        )
+        latents = latents_t.swapaxes(0, 1)
+        policy_logits = jax.tree_util.tree_map(
+            lambda x: x.swapaxes(0, 1), policy_t
+        )
+        values = values_t.swapaxes(0, 1)
+
+        B, U, P = search_candidates.shape[:3]
+        full_masks = jnp.broadcast_to(
+            action_masks[..., None],
+            (*action_masks.shape, 2),
+        ).reshape(B, U, P, self.height, self.width, 4, 2)
+        joint_log_probs = hierarchical_log_probs(policy_logits, full_masks)
+        candidate_log_probs = jnp.take_along_axis(
+            joint_log_probs, search_candidates, axis=-1
+        )
+        pi_loss = -jnp.sum(search_policy * candidate_log_probs, axis=-1).mean()
+        vf_loss = 0.5 * jnp.square(values - search_values).mean()
+
+        if obs.shape[1] > 1:
+            source_latents = latents[:, :-1]
+            target_latents = jax.lax.stop_gradient(latents[:, 1:])
+            flat_source = source_latents.reshape(-1, *source_latents.shape[-3:])
+            flat_options = options[:, :-1].reshape(-1)
+            afterstates = self.net.apply(
+                params, flat_source, flat_options,
+                method=self.net.afterstate_model
+            )
+            chance_logits = self.net.apply(
+                params, afterstates, method=self.net.chance_model
+            )
+            sample_count = afterstates.shape[0]
+            expanded_afterstates = jnp.broadcast_to(
+                afterstates[:, None],
+                (sample_count, self.num_chance_codes, *afterstates.shape[1:]),
+            ).reshape(-1, *afterstates.shape[1:])
+            chance_codes = jnp.broadcast_to(
+                jnp.arange(self.num_chance_codes)[None],
+                (sample_count, self.num_chance_codes),
+            ).reshape(-1)
+            predicted_latents, predicted_prefix = self.net.apply(
+                params, expanded_afterstates, chance_codes,
+                method=self.net.outcome_model
+            )
+            predicted_latents = predicted_latents.reshape(
+                sample_count, self.num_chance_codes,
+                *predicted_latents.shape[1:]
+            )
+            predicted_prefix = predicted_prefix.reshape(
+                sample_count, self.num_chance_codes
+            )
+            predicted_projection = self.net.apply(
+                params, predicted_latents, method=self.net.project
+            )
+            predicted_projection = self.net.apply(
+                params, predicted_projection, method=self.net.predictor
+            )
+            target_projection = self.net.apply(
+                params,
+                target_latents.reshape(-1, *target_latents.shape[-3:]),
+                method=self.net.project,
+            )
+
+            def normalize(x):
+                return x / jnp.sqrt(
+                    jnp.sum(jnp.square(x), axis=-1, keepdims=True) + 1e-8
+                )
+
+            valid = (1.0 - dones[:, :-1]).reshape(-1)
+            consistency = -jnp.sum(
+                normalize(predicted_projection)
+                * normalize(jax.lax.stop_gradient(target_projection))[:, None],
+                axis=-1,
+            )
+            posterior = jax.lax.stop_gradient(
+                jax.nn.softmax(-consistency / 0.1, axis=-1)
+            )
+            denominator = jnp.maximum(valid.sum(), 1.0)
+            consistency_loss = jnp.sum(
+                jnp.sum(posterior * consistency, axis=-1) * valid
+            ) / denominator
+            chance_loss = -jnp.sum(
+                posterior * jax.nn.log_softmax(chance_logits, axis=-1), axis=-1
+            )
+            consistency_loss = consistency_loss + 0.1 * (
+                jnp.sum(chance_loss * valid) / denominator
+            )
+            prefix_errors = jnp.square(
+                predicted_prefix - rewards[:, :-1].reshape(-1, 1)
+            )
+            prefix_loss = 0.5 * jnp.sum(
+                jnp.sum(posterior * prefix_errors, axis=-1) * valid
+            ) / denominator
+        else:
+            consistency_loss = jnp.asarray(0.0)
+            prefix_loss = jnp.asarray(0.0)
+
+        auxiliary_loss = jnp.asarray(0.0)
+        if enemy_general_targets is not None:
+            general_logits, troop_prediction, owner_logits, opponent_logits = (
+                self.net.apply(params, latents, method=self.net.auxiliary_heads)
+            )
+            general_loss = -jnp.sum(
+                enemy_general_targets
+                * jax.nn.log_softmax(general_logits, axis=-1), axis=-1
+            ).mean()
+            troop_loss = optax.huber_loss(
+                troop_prediction, jnp.log1p(enemy_troop_targets), delta=1.0
+            ).mean()
+            owner_loss = optax.sigmoid_binary_cross_entropy(
+                owner_logits, enemy_owner_targets
+            ).mean()
+            opponent_loss = -jnp.take_along_axis(
+                jax.nn.log_softmax(opponent_logits, axis=-1),
+                opponent_option_targets[..., None], axis=-1,
+            ).mean()
+            auxiliary_loss = (
+                general_loss + troop_loss + owner_loss + opponent_loss
+            )
+
+        total = (
+            pi_loss + self.vf_coef * vf_loss
+            + 0.1 * consistency_loss + 0.1 * prefix_loss
+            + 0.05 * auxiliary_loss
+        )
+        return total, (pi_loss, vf_loss, consistency_loss, prefix_loss)
+
     def compute_advantages(
         self,
         rewards: jnp.ndarray,
@@ -409,42 +710,68 @@ class GeneralsPPOTrainer:
         """
         Performs mini-batch SGD updates over flat rollout batch.
         """
+        del next_carry_states
         T, B_env, P, C, H, W = transitions.obs.shape
-        flat_size = T * B_env
-        
-        # Flatten time and environment batch dimensions
-        obs = transitions.obs.reshape(flat_size, P, C, H, W)
-        features = transitions.carry_states.shape[-1]
-        carry_states = transitions.carry_states.reshape(flat_size, P, H, W, features)
-        search_actions = transitions.search_actions.reshape(flat_size, P)
-        search_values = transitions.search_values.reshape(flat_size, P)
-        action_masks = transitions.action_masks.reshape(flat_size, P, -1)
-        options = transitions.options.reshape(flat_size, P)
-        rewards = transitions.rewards.reshape(flat_size, P)
-        next_carry_states_flat = next_carry_states.reshape(flat_size, P, H, W, features)
-        
-        # Shuffle and reshape indices into static mini-batches
-        perm = jax.random.permutation(key, flat_size)
-        num_batches = flat_size // self.batch_size
-        perm = perm[:num_batches * self.batch_size].reshape(num_batches, self.batch_size)
+        unroll = min(self.unroll_steps, T)
+        num_windows = T // unroll
+        usable = num_windows * unroll
+
+        def to_sequences(array):
+            trailing = array.shape[2:]
+            array = array[:usable].reshape(
+                num_windows, unroll, B_env, *trailing
+            )
+            axes = (0, 2, 1, *range(3, array.ndim))
+            return array.transpose(axes).reshape(
+                num_windows * B_env, unroll, *trailing
+            )
+
+        obs = to_sequences(transitions.obs)
+        dones = to_sequences(transitions.dones)
+        action_masks = to_sequences(transitions.action_masks)
+        search_candidates = to_sequences(transitions.search_candidates)
+        search_policy = to_sequences(transitions.search_policy)
+        search_values = to_sequences(transitions.search_values)
+        options = to_sequences(transitions.options)
+        rewards = to_sequences(transitions.rewards)
+        general_targets = to_sequences(transitions.enemy_general_targets)
+        troop_targets = to_sequences(transitions.enemy_troop_targets)
+        owner_targets = to_sequences(transitions.enemy_owner_targets)
+        opponent_targets = to_sequences(transitions.opponent_option_targets)
+        carry_sequences = to_sequences(transitions.carry_states)
+        initial_carries = carry_sequences[:, 0]
+
+        sequence_count = obs.shape[0]
+        mini_batch_size = min(self.batch_size, sequence_count)
+        perm = jax.random.permutation(key, sequence_count)
+        num_batches = max(sequence_count // mini_batch_size, 1)
+        perm = perm[:num_batches * mini_batch_size].reshape(
+            num_batches, mini_batch_size
+        )
         
         def batch_step(carry_state, i):
             state_val = carry_state
             batch_idx = perm[i]
             
             m_obs = obs[batch_idx]
-            m_carry = carry_states[batch_idx]
-            m_actions = search_actions[batch_idx]
-            m_values = search_values[batch_idx]
+            m_carry = initial_carries[batch_idx]
+            m_dones = dones[batch_idx]
             m_masks = action_masks[batch_idx]
+            m_candidates = search_candidates[batch_idx]
+            m_policy = search_policy[batch_idx]
+            m_values = search_values[batch_idx]
             m_options = options[batch_idx]
             m_rewards = rewards[batch_idx]
-            m_next_carry = next_carry_states_flat[batch_idx]
+            m_general = general_targets[batch_idx]
+            m_troops = troop_targets[batch_idx]
+            m_owners = owner_targets[batch_idx]
+            m_opponent = opponent_targets[batch_idx]
             
-            grad_fn = jax.value_and_grad(self.loss_fn, has_aux=True)
+            grad_fn = jax.value_and_grad(self.sequence_loss_fn, has_aux=True)
             (loss, aux), grads = grad_fn(
-                state_val.params, m_carry, m_obs, m_actions, m_values, m_masks,
-                m_options, m_rewards, m_next_carry
+                state_val.params, m_carry, m_obs, m_dones,
+                m_masks, m_candidates, m_policy, m_values,
+                m_options, m_rewards, m_general, m_troops, m_owners, m_opponent
             )
             if self.axis_name is not None:
                 grads = jax.lax.pmean(grads, axis_name=self.axis_name)
@@ -471,10 +798,11 @@ class GeneralsPPOTrainer:
         env_obs: Dict[int, Dict[str, jnp.ndarray]],
         carry_states: jnp.ndarray,
         belief: BeliefState,
-        key: jax.random.PRNGKey
+        key: jax.random.PRNGKey,
+        opponent_params: Optional[Any] = None,
     ) -> Tuple[TrainState, State, Dict[int, Dict[str, jnp.ndarray]], jnp.ndarray, BeliefState, jnp.ndarray, jnp.ndarray]:
         """
-        Complete BSV-EZ Hybrid training step.
+        Complete online EfficientZero training step.
         """
         rollout_key, update_key = jax.random.split(key)
         
@@ -487,7 +815,7 @@ class GeneralsPPOTrainer:
             states, obses, carry_s, bel = carry
             next_states, next_obses, next_carry, next_bel, step_transitions = jax.vmap(
                 lambda s, o, c, b, k: self.play_env_step(
-                    s, o, c, train_state.params, b, k
+                    s, o, c, train_state.params, b, k, opponent_params
                 )
             )(states, obses, carry_s, bel, step_keys)
             return (next_states, next_obses, next_carry, next_bel), step_transitions
@@ -497,6 +825,39 @@ class GeneralsPPOTrainer:
             (env_state, env_obs, carry_states, belief),
             rollout_keys,
         )
+
+        # EfficientZero n-step corrected value targets. Search values bootstrap
+        # inside the rollout; the final real observation bootstraps its tail.
+        final_obs0 = next_obses[0]["observation"]
+        final_carry0, (_, final_value0) = self.net.apply(
+            train_state.params, next_carry[:, 0], final_obs0
+        )
+        effective_opponent_params = (
+            train_state.params if opponent_params is None else opponent_params
+        )
+        final_obs1 = next_obses[1]["observation"]
+        _, (_, final_value1) = self.net.apply(
+            effective_opponent_params, next_carry[:, 1], final_obs1
+        )
+        final_values = jnp.stack([
+            final_value0.squeeze(-1), final_value1.squeeze(-1)
+        ], axis=1)
+        value_sequence = jnp.concatenate(
+            [transitions.search_values, final_values[None]], axis=0
+        )
+        targets = []
+        rollout_length = transitions.rewards.shape[0]
+        for start in range(rollout_length):
+            end = min(start + self.td_steps, rollout_length)
+            target = jnp.zeros_like(final_values)
+            alive = jnp.ones_like(final_values)
+            discount = 1.0
+            for index in range(start, end):
+                target = target + discount * alive * transitions.rewards[index]
+                alive = alive * (1.0 - transitions.dones[index])
+                discount *= self.gamma
+            targets.append(target + discount * alive * value_sequence[end])
+        transitions = transitions._replace(search_values=jnp.stack(targets))
         
         # 2. Append next_carry target states
         next_carry_states = jnp.concatenate([

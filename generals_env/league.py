@@ -1,5 +1,7 @@
 import json
 import os
+import random
+import copy
 from typing import Dict, List, Any
 
 class LeagueManager:
@@ -21,7 +23,11 @@ class LeagueManager:
                     }
                 }
             ],
-            "matches": []   # List of match logs
+            "matches": [],  # List of match logs
+            "payoffs": {},
+            "agents": {},
+            "snapshots": {},
+            "lifecycle_events": [],
         }
         self.load_stats()
 
@@ -30,6 +36,13 @@ class LeagueManager:
             try:
                 with open(self.stats_path, "r") as f:
                     self.stats = json.load(f)
+                self.stats.setdefault("payoffs", {})
+                self.stats.setdefault("matches", [])
+                self.stats.setdefault("history", [])
+                self.stats.setdefault("training_logs", [])
+                self.stats.setdefault("agents", {})
+                self.stats.setdefault("snapshots", {})
+                self.stats.setdefault("lifecycle_events", [])
             except Exception as e:
                 print(f"Error loading stats file: {e}. Reinitializing.")
                 self.save_stats()
@@ -47,10 +60,137 @@ class LeagueManager:
     def get_elo(self, agent_name: str) -> float:
         return self.stats["elos"].get(agent_name, 1000.0)
 
-    def register_checkpoint(self, checkpoint_name: str, elo_init: float = 1000.0):
+    def register_agent(
+        self, name: str, role: str, step: int = 0, parent: str = None
+    ):
+        agent = self.stats.setdefault("agents", {}).setdefault(name, {})
+        agent.setdefault("role", role)
+        agent.setdefault("generation", 0)
+        agent.setdefault("last_reset_step", step)
+        agent.setdefault("parent", parent)
+        if parent is not None and agent.get("parent") is None:
+            agent["parent"] = parent
+        agent["status"] = "active"
+        self.stats.setdefault("elos", {}).setdefault(name, 1000.0)
+        self.save_stats()
+
+    def register_checkpoint(
+        self,
+        checkpoint_name: str,
+        elo_init: float = 1000.0,
+        parent: str = None,
+        role: str = "historical",
+        step: int = 0,
+        generation: int = 0,
+    ):
         if checkpoint_name not in self.stats["elos"]:
             self.stats["elos"][checkpoint_name] = elo_init
-            self.save_stats()
+        snapshot = self.stats.setdefault("snapshots", {}).setdefault(
+            checkpoint_name,
+            {
+                "parent": parent,
+                "role": role,
+                "step": step,
+                "generation": generation,
+            },
+        )
+        if parent is not None and snapshot.get("parent") is None:
+            snapshot["parent"] = parent
+        snapshot.setdefault("role", role)
+        snapshot.setdefault("step", step)
+        snapshot.setdefault("generation", generation)
+        self.save_stats()
+
+    def retire_agent(
+        self, name: str, snapshot_name: str, step: int, reason: str
+    ):
+        if name not in self.stats.get("agents", {}):
+            raise KeyError(f"Unknown active agent: {name}")
+        agent = self.stats["agents"][name]
+        old_generation = int(agent.get("generation", 0))
+        retired_elo = self.get_elo(name)
+        payoffs = self.stats.setdefault("payoffs", {})
+        retired_payoffs = copy.deepcopy(payoffs.get(name, {}))
+        self.register_checkpoint(
+            snapshot_name,
+            elo_init=retired_elo,
+            parent=name,
+            role=agent["role"],
+            step=step,
+            generation=old_generation,
+        )
+        agent["generation"] = old_generation + 1
+        agent["last_reset_step"] = step
+        payoffs[snapshot_name] = retired_payoffs
+        for opponent, opponent_records in list(payoffs.items()):
+            if opponent == name:
+                continue
+            if name in opponent_records:
+                opponent_records[snapshot_name] = copy.deepcopy(
+                    opponent_records[name]
+                )
+                del opponent_records[name]
+        payoffs[name] = {}
+        parent = agent.get("parent")
+        if parent:
+            self.stats["elos"][name] = self.get_elo(parent)
+        self.stats.setdefault("lifecycle_events", []).append({
+            "type": "retire_and_reset",
+            "agent": name,
+            "snapshot": snapshot_name,
+            "step": step,
+            "reason": reason,
+            "generation": old_generation,
+        })
+        self.save_stats()
+
+    def retirement_decision(
+        self,
+        name: str,
+        opponents: List[str],
+        threshold: float,
+        min_games: int,
+        current_step: int,
+        max_steps: int,
+    ):
+        """Return whether an exploiter should snapshot and reset."""
+        if name not in self.stats.get("agents", {}):
+            return False, "unregistered"
+        records = [
+            self.stats.get("payoffs", {}).get(name, {}).get(opponent)
+            for opponent in opponents
+        ]
+        games = sum(int(record["games"]) for record in records if record)
+        score = sum(float(record["score"]) for record in records if record)
+        if games >= min_games and score / games >= threshold:
+            return True, f"win_rate={score / games:.3f} over {games} games"
+        age = current_step - int(
+            self.stats["agents"][name].get("last_reset_step", 0)
+        )
+        if max_steps > 0 and age >= max_steps:
+            return True, f"max_age={age}"
+        return False, f"games={games},age={age}"
+
+    def build_evaluation_schedule(
+        self,
+        active: List[str],
+        historical: List[str],
+        rng: random.Random,
+        max_historical: int = 4,
+    ):
+        """Active round robin plus active-versus-history payoff coverage."""
+        schedule = [
+            (active[i], active[j])
+            for i in range(len(active))
+            for j in range(i + 1, len(active))
+        ]
+        history = list(dict.fromkeys(historical))
+        if max_historical >= 0 and len(history) > max_historical:
+            history = rng.sample(history, max_historical)
+        schedule.extend(
+            (agent, snapshot) for agent in active for snapshot in history
+        )
+        return schedule
 
     def update_elos(self, p0_name: str, p1_name: str, score0: float, step: int = 0, K: float = 32.0):
         """
@@ -74,6 +214,7 @@ class LeagueManager:
         # Save ELOs
         self.stats["elos"][p0_name] = round(r0_new, 1)
         self.stats["elos"][p1_name] = round(r1_new, 1)
+        self.record_payoff(p0_name, p1_name, score0)
         
         # Record history snapshot with the actual training step
         self.stats["history"].append({
@@ -81,6 +222,41 @@ class LeagueManager:
             "elos": {name: val for name, val in self.stats["elos"].items()}
         })
         self.save_stats()
+
+    def record_payoff(self, player: str, opponent: str, score: float):
+        """Update directional empirical payoffs used by PFSP sampling."""
+        payoffs = self.stats.setdefault("payoffs", {})
+        for left, right, result in (
+            (player, opponent, score),
+            (opponent, player, 1.0 - score),
+        ):
+            matchup = payoffs.setdefault(left, {}).setdefault(
+                right, {"games": 0, "score": 0.0}
+            )
+            matchup["games"] += 1
+            matchup["score"] += float(result)
+
+    def get_win_rate(self, player: str, opponent: str) -> float:
+        matchup = self.stats.get("payoffs", {}).get(player, {}).get(opponent)
+        if not matchup or matchup["games"] == 0:
+            return 0.5
+        return float(matchup["score"]) / int(matchup["games"])
+
+    def sample_pfsp(
+        self,
+        player: str,
+        candidates: List[str],
+        rng: random.Random,
+        exponent: float = 2.0,
+    ) -> str:
+        """Prioritized fictitious self-play: prefer opponents not yet beaten."""
+        if not candidates:
+            raise ValueError("PFSP requires at least one opponent")
+        weights = [
+            max(1e-3, 1.0 - self.get_win_rate(player, name)) ** exponent
+            for name in candidates
+        ]
+        return rng.choices(candidates, weights=weights, k=1)[0]
 
     def log_match(self, p0_name: str, p1_name: str, winner: int, turns: int, p0_troops: int, p1_troops: int):
         """

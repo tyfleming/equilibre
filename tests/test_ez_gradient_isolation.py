@@ -30,6 +30,10 @@ def test_ez_gradient_isolation():
     dummy_rewards = jnp.zeros((1, 2))
     dummy_options = jnp.zeros((1, 2), dtype=jnp.int32)
     dummy_search_actions = jnp.zeros((1, 2), dtype=jnp.int32)
+    dummy_search_policy = jax.nn.one_hot(dummy_search_actions, 4)
+    dummy_search_candidates = jnp.broadcast_to(
+        jnp.arange(4), (1, 2, 4)
+    )
     dummy_search_values = jnp.zeros((1, 2))
     
     # We want to check gradients with respect to next_carry_states
@@ -41,8 +45,10 @@ def test_ez_gradient_isolation():
             train_state.params,
             dummy_carry,
             dummy_obs,
-            dummy_search_actions,
-            dummy_search_values,
+                dummy_search_actions,
+                dummy_search_candidates,
+                dummy_search_policy,
+                dummy_search_values,
             dummy_masks,
             dummy_options,
             dummy_rewards,
