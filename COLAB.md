@@ -1,46 +1,45 @@
-# Running Generals.io MARL in Google Colab (GPU / TPU)
+# Running Generals.io BSV-EZ RL in Google Colab (GPU / TPU)
 
-Because our entire environment and PPO training loop is built in pure JAX, you can run the exact same codebase on Google Colab's hardware accelerators (GPU or TPU) with **zero code modifications**.
+Because our entire environment, search algorithms, pathfinders, and neural network updates are implemented in JAX, you can train and evaluate the model on Google Colab's hardware accelerators (GPU or TPU) with **zero code modifications**.
 
-This guide outlines the runtime configuration, environment setup, and how to expose the real-time Web Dashboard from your Colab VM.
+This guide outlines the runtime selection, environment setup, running the validation tests, starting simulations, and exposing the live web dashboard.
 
 ---
 
 ## 1. Selecting the Runtime in Colab
-1. Open Google Colab.
-2. In the top menu, go to **Runtime** -> **Change runtime type**.
-3. Choose your accelerator:
-   * **GPU**: Select **T4 GPU** or **A100 GPU**.
-   * **TPU**: Select **TPU v2** (Google Colab TPU v2 runtime).
+1. Open your Google Colab notebook.
+2. In the top menu, navigate to **Runtime** -> **Change runtime type**.
+3. Choose your hardware accelerator:
+   *   **GPU**: Select **T4 GPU** (Free) or **A100 GPU / L4 GPU** (Colab Pro).
+   *   **TPU**: Select **TPU v2 / TPU v5e** runtime.
 
 ---
 
-## 2. Environment Setup (Colab Notebook Cell 1)
+## 2. Environment Setup & Dependency Installation
 
-Execute the following cell to install JAX dependencies. Colab pre-installs standard JAX, but running this guarantees optimal libraries and adds the tunneling package (`localtunnel`) to view the live dashboard:
+Execute the following cell in your Colab notebook to install all required libraries and bootstrap the `localtunnel` utility:
 
 ```bash
-# 1. Install project dependencies
-!pip install flax optax chex fastapi uvicorn uvicorn[standard] nest-asyncio
+# 1. Install JAX, Flax, Optax, FastAPI, and server dependencies
+!pip install flax optax chex fastapi uvicorn[standard] nest-asyncio
 
-# 2. Install localtunnel to expose the dashboard
+# 2. Install localtunnel to expose the dashboard publicly
 !npm install -g localtunnel
 ```
 
 ---
 
-## 2b. Cloning the Private Repository Securely
+## 3. Cloning the Private Repository Securely
 
-Since your repository `tyrellto/equilibre` is private, you must authenticate to clone it. We recommend using **Colab Secrets** (the key icon in the left sidebar) to avoid exposing your GitHub Personal Access Token (PAT) in the notebook:
+Since `tyrellto/equilibre` is a private repository, use **Colab Secrets** to authenticate safely without exposing your token in the code cells:
 
-### Option A: Using Colab Secrets (Recommended)
 1. Generate a classic GitHub Personal Access Token (PAT) with `repo` scope.
-2. In Colab, click the **Secrets (Key)** icon in the left sidebar.
-3. Add a new secret:
-   * Name: `GITHUB_TOKEN`
-   * Value: `your_personal_access_token`
+2. In the left-hand sidebar of Google Colab, click the **Secrets (Key)** icon.
+3. Create a new secret:
+   *   Name: `GITHUB_TOKEN`
+   *   Value: `your_personal_access_token`
 4. Toggle the switch to **grant notebook access** to this secret.
-5. Execute this cell to clone and switch directories:
+5. Run the following cell:
 
 ```python
 from google.colab import userdata
@@ -51,19 +50,11 @@ token = userdata.get('GITHUB_TOKEN')
 %cd equilibre
 ```
 
-### Option B: Direct Clone (Manual URL)
-If you do not want to use Secrets, you can pass your token directly:
-
-```bash
-!git clone https://your_personal_access_token@github.com/tyrellto/equilibre.git
-%cd equilibre
-```
-
 ---
 
-## 3. TPU Initialization (Only needed if using TPU runtime)
+## 4. TPU Core Initialization (Only needed for TPU Runtimes)
 
-If you selected the **TPU** runtime, execute this block at the very start of your notebook. JAX will connect to the Colab TPU cluster and register TPU cores as default devices:
+If you selected the **TPU** runtime, run this cell at the start of your notebook to connect JAX to the TPU worker nodes:
 
 ```python
 import jax
@@ -71,103 +62,94 @@ import jax
 try:
     import jax.tools.colab_tpu
     jax.tools.colab_tpu.setup_tpu()
-    print("TPU Initialization Complete!")
+    print("✓ TPU Core Initialization Complete!")
 except Exception as e:
     print("Not running on Colab TPU, defaulting to JAX auto-discovery.")
 
 print(f"JAX Default Device: {jax.devices()[0]}")
-# Should output: TPU or GPU (cuda/mps) depending on your runtime selection
+# Should output: TPU or GPU (cuda) depending on runtime selection
 ```
 
 ---
 
-## 4. Starting League Training (Colab Notebook Cell 3)
+## 5. Running the System & Math Verification Suite
 
-We start the training script in the background and redirect all stdout and stderr output to a log file (`league_training.log`). We use `sys.executable` to ensure the process runs on the exact same Python interpreter kernel:
+Verify that all mathematical models, pathfinders, gradient constraints, and league mechanisms compile correctly on the Colab VM:
 
+```bash
+# Run the complete test suite
+!PYTHONPATH=. python tests/test_ez_representation.py
+!PYTHONPATH=. python tests/test_ez_bounds.py
+!PYTHONPATH=. python tests/test_ez_gradient_isolation.py
+!PYTHONPATH=. python tests/test_belief_math.py
+!PYTHONPATH=. python tests/test_pathfinder_extreme.py
+!PYTHONPATH=. python tests/test_league_robustness.py
+!PYTHONPATH=. python tests/test_pomcp.py
+```
+
+---
+
+## 6. Starting Training Simulations
+
+Launch training in the background and redirect output logs:
+
+### Option A: Standard PPO RL Trainer
 ```python
-# Run training in background and redirect output to a log file
 import subprocess
 import sys
 
-# Ensure log file is opened and flushed correctly
-with open("league_training.log", "w") as log_file:
-    log_file.write("--- Initializing training background process ---\n")
+with open("training.log", "w") as log:
+    log.write("--- Starting PPO Training Simulation ---\n")
 
-# Open in append mode for the subprocess
-log_file = open("league_training.log", "a")
-
-try:
-    training_proc = subprocess.Popen(
-        [sys.executable, "train_league.py", "--steps", "5000", "--height", "15", "--width", "15", "--num_envs", "128"],
-        stdout=log_file,
-        stderr=log_file,
-        text=True
-    )
-    print("League training started in background. Logs are written to league_training.log.")
-except Exception as e:
-    print(f"✗ Failed to start background training: {str(e)}")
+proc = subprocess.Popen(
+    [sys.executable, "train_rl.py", "--num_envs", "64", "--batch_size", "256", "--precision", "bfloat16"],
+    stdout=open("training.log", "a"),
+    stderr=open("training.log", "a")
+)
+print("PPO training started in the background. Tail logs with: !tail -n 20 training.log")
 ```
 
----
-
-## 4b. Verifying Training Status & Logs
-
-To check if the background training process is running correctly or if it crashed on startup, execute this cell:
-
+### Option B: AlphaStar League Manager Population
 ```python
-import time
+import subprocess
+import sys
 
-# Wait 3 seconds to let compilation/startup finish
-time.sleep(3)
+with open("league.log", "w") as log:
+    log.write("--- Starting AlphaStar League Manager ---\n")
 
-exit_code = training_proc.poll()
-if exit_code is None:
-    print("✓ League training is running successfully in the background!")
-else:
-    print(f"✗ League training crashed. Exit code: {exit_code}")
-    print("--- Start of Crash Logs ---")
-    with open("league_training.log", "r") as f:
-        print(f.read())
-```
-
-To tail the logs dynamically and see the live ELO and Loss steps, run this:
-
-```bash
-!tail -n 20 league_training.log
+proc = subprocess.Popen(
+    [sys.executable, "train_league.py", "--num_envs", "64", "--precision", "bfloat16"],
+    stdout=open("league.log", "a"),
+    stderr=open("league.log", "a")
+)
+print("League training started in the background. Tail logs with: !tail -n 20 league.log")
 ```
 
 ---
 
-## 5. Exposing the live Dashboard (Colab Notebook Cell 4)
+## 7. Exposing the Live Web Dashboard
 
-Since Colab runs on a remote VM, you cannot access `http://localhost:8000` directly. Instead, we run our FastAPI server in a background thread and tunnel it using `localtunnel`:
+To view ELO standing curves and training updates in real-time, execute this cell to start the server and secure tunnel:
 
 ```python
 import threading
 import uvicorn
 import nest_asyncio
+import urllib.request
 from server import app
 
-# 1. Allow nested event loops in Colab
+# 1. Allow nested loop execution in Colab
 nest_asyncio.apply()
 
-# 2. Run FastAPI server in a background thread
-def run_server():
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+# 2. Run dashboard backend in thread
+threading.Thread(target=lambda: uvicorn.run(app, host="0.0.0.0", port=8000), daemon=True).start()
+print("✓ Dashboard backend started.")
 
-server_thread = threading.Thread(target=run_server, daemon=True)
-server_thread.start()
-print("Dashboard backend started on port 8000.")
-
-# 3. Expose port 8000 to a public URL via localtunnel
-import getpass
-import urllib.request
-# Get Colab VM external IP (needed by localtunnel for authorization)
+# 3. Retrieve Colab VM IP (needed for localtunnel password authorization)
 colab_ip = urllib.request.urlopen('https://ipv4.icanhazip.com').read().decode('utf8').strip()
-print(f"Your Colab VM password/IP is: {colab_ip}")
+print(f"\n👉 Colab VM External IP (localtunnel password): {colab_ip}")
 
-# Start localtunnel
+# 4. Expose port 8000
 !lt --port 8000
-# Click the link generated by localtunnel and paste the Colab VM IP above to view the dashboard live!
+# Click the generated link and paste the printed IP address to log in!
 ```
