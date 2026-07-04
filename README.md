@@ -326,7 +326,61 @@ Use these substitutions with either training command:
 The first invocation compiles the complete training step. Compilation time is
 reported separately and is not included in steady-state SPS.
 
-## 7. Checkpoints and league lifecycle
+## 7. Modal GPU training
+
+Modal is an alternative managed compute backend for NVIDIA GPUs. It does not
+provide TPU workers. The launcher builds a CUDA-enabled JAX image, uploads the
+current local source, and persists checkpoints and league state in the
+`equilibre-training` Modal Volume.
+
+Install and authenticate the Modal CLI once:
+
+```bash
+uv sync --extra modal
+uv run --extra modal modal setup
+```
+
+Start detached single-policy training on an L40S:
+
+```bash
+uv run --extra modal modal run --detach modal_train.py \
+  --mode rl \
+  --gpu L40S \
+  --run-name rl-l40s \
+  --arguments "--height 18 --width 18 --num_envs 64 \
+    --steps_per_rollout 128 --batch_size 256 --steps 5000 \
+    --features 48 --attention axial --precision bfloat16 \
+    --num_simulations 32 --depth 4 --num_candidates 16 \
+    --num_chance_codes 8 --search_mode standard"
+```
+
+Start detached league training on an A100-80GB:
+
+```bash
+uv run --extra modal modal run --detach modal_train.py \
+  --mode league \
+  --gpu A100-80GB \
+  --run-name league-a100 \
+  --arguments "--height 18 --width 18 --num_envs 16 \
+    --steps_per_rollout 64 --batch_size 128 --steps 5000 \
+    --features 48 --attention axial --precision bfloat16 \
+    --num_simulations 32 --depth 4 --num_candidates 16 \
+    --num_chance_codes 8 --search_mode standard \
+    --league_agent_mode host_sequential --resume"
+```
+
+Supported Modal GPU requests include `T4`, `L4`, `A10`, `L40S`, `A100-40GB`,
+`A100-80GB`, `H100`, `H200`, and `B200`. Multi-GPU requests use syntax such as
+`--gpu A100:2`; use these with `train_rl.py`, which can map across visible
+devices. The league launcher remains single-device and should request one GPU.
+
+Each `--run-name` gets an isolated directory under `/data/runs/` in the Volume.
+Single-policy checkpoints default to `checkpoints/model.params`. League
+checkpoints and `league_stats.json` are written into the same persistent run
+directory. The remote function has Modal's maximum 24-hour execution timeout;
+use checkpoints and repeated detached runs for longer training.
+
+## 8. Checkpoints and league lifecycle
 
 Single-policy training writes parameters to `--save_path`, but `train_rl.py`
 does not currently auto-load them. League training resumes compatible active
@@ -338,7 +392,7 @@ Checkpoints are stored in `checkpoints/`; Elo, ancestry, payoffs, and retirement
 events are stored in `league_stats.json`. Old checkpoints with incompatible
 parameter shapes are reported and skipped.
 
-## 8. Important controls
+## 9. Important controls
 
 | Option | Effect |
 |---|---|
@@ -365,7 +419,7 @@ Changing board dimensions, features, attention mode, chance-code count, or
 auxiliary-head structure changes parameter shapes and invalidates old
 checkpoints.
 
-## 9. Local CPU training
+## 10. Local CPU training
 
 For a local correctness run:
 
@@ -380,7 +434,7 @@ PYTHONPATH=. uv run python train_rl.py \
 Apple Silicon currently uses JAX CPU unless a compatible experimental Metal
 plugin is installed.
 
-## 10. Dashboard and CLI reference
+## 11. Dashboard and CLI reference
 
 ```bash
 PYTHONPATH=. uv run python server.py
