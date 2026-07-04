@@ -333,7 +333,12 @@ class GeneralsPPOTrainer:
         
         # 1. Policy Loss: Cross Entropy with respect to search actions
         policy_loss = -jnp.take_along_axis(log_probs, search_actions[:, :, None], axis=-1).squeeze(-1)
-        pi_loss = policy_loss.mean()
+        
+        # Avoid gradient explosions by masking out steps where the search target was invalid (e.g. startup/no-troops)
+        target_valid = jnp.take_along_axis(flat_masks, search_actions[:, :, None], axis=-1).squeeze(-1)
+        policy_loss = jnp.where(target_valid, policy_loss, 0.0)
+        num_valid = jnp.maximum(jnp.sum(target_valid), 1.0)
+        pi_loss = jnp.sum(policy_loss) / num_valid
         
         # 2. Value Loss: MSE with respect to search values
         vf_loss = 0.5 * jnp.square(values - search_values).mean()
@@ -364,8 +369,12 @@ class GeneralsPPOTrainer:
         )
         
         # Cosine similarity loss (negated because we minimize loss)
-        proj_pred_norm = proj_pred / (jnp.linalg.norm(proj_pred, axis=-1, keepdims=True) + 1e-8)
-        proj_target_norm = proj_target / (jnp.linalg.norm(proj_target, axis=-1, keepdims=True) + 1e-8)
+        def stable_normalize(x):
+            square_sum = jnp.sum(jnp.square(x), axis=-1, keepdims=True)
+            return x / jnp.sqrt(square_sum + 1e-8)
+            
+        proj_pred_norm = stable_normalize(proj_pred)
+        proj_target_norm = stable_normalize(proj_target)
         rep_loss = -jnp.sum(proj_pred_norm * proj_target_norm, axis=-1).mean()
         
         # 5. Value Prefix Loss (MSE vs actual environment step rewards)
