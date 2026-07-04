@@ -356,6 +356,10 @@ Start detached single-policy training on an L40S:
 uv run --extra modal modal run --detach modal_train.py \
   --mode rl \
   --gpu L40S \
+  --cpu 12 \
+  --memory 49152 \
+  --xla-memory-fraction 0.90 \
+  --timeout-hours 24 \
   --run-name rl-l40s \
   --arguments "--height 18 --width 18 --num_envs 64 \
     --steps_per_rollout 128 --batch_size 256 --steps 5000 \
@@ -370,6 +374,10 @@ Start detached league training on an A100-80GB:
 uv run --extra modal modal run --detach modal_train.py \
   --mode league \
   --gpu A100-80GB \
+  --cpu 16 \
+  --memory 65536 \
+  --xla-memory-fraction 0.90 \
+  --timeout-hours 24 \
   --run-name league-a100 \
   --arguments "--height 18 --width 18 --num_envs 16 \
     --steps_per_rollout 64 --batch_size 128 --steps 5000 \
@@ -382,13 +390,35 @@ uv run --extra modal modal run --detach modal_train.py \
 Supported Modal GPU requests include `T4`, `L4`, `A10`, `L40S`, `A100-40GB`,
 `A100-80GB`, `H100`, `H200`, and `B200`. Multi-GPU requests use syntax such as
 `--gpu A100:2`; use these with `train_rl.py`, which can map across visible
-devices. The league launcher remains single-device and should request one GPU.
+devices. The league launcher remains single-device and rejects multi-GPU
+requests.
+
+The launcher is tuned for dedicated Modal GPUs:
+
+- CUDA-enabled JAX is installed into a cached Modal Image; Modal supplies the
+  host NVIDIA driver and CUDA Driver API.
+- XLA preallocates 90% of GPU memory by default, reducing allocator overhead
+  while retaining workspace headroom. Adjust with `--xla-memory-fraction`.
+- Compiled JAX executables are cached under the run directory and reused by
+  later containers with the same shapes and GPU-compatible executable.
+- One retry is enabled for transient function failures. Since full checkpoints
+  default to resume, a restarted container continues from the latest bundle.
+- `nvidia-smi -L` is printed at startup; GPU utilization, memory, and power are
+  available in Modal's function metrics.
+- T4 requests reject `bfloat16`, because T4 lacks native BF16 tensor cores. Use
+  `float32`; use BF16 on L4/L40S/A100/H100/H200/B200.
 
 Each `--run-name` gets an isolated directory under `/data/runs/` in the Volume.
 Single-policy checkpoints default to `checkpoints/model.params`. League
 checkpoints and `league_stats.json` are written into the same persistent run
 directory. The remote function has Modal's maximum 24-hour execution timeout;
 use checkpoints and repeated detached runs for longer training.
+
+For this environment-heavy workload, increase `--cpu` alongside `--num_envs`.
+If Modal reports low GPU utilization with saturated CPU, add CPU cores. If GPU
+memory is nearly full, reduce environment count, simulations, beam widths, or
+`--xla-memory-fraction`. Modal supports up to eight GPUs on most listed types,
+but requests above two GPUs can have longer scheduling latency.
 
 ## 8. Checkpoints and league lifecycle
 

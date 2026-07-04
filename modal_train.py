@@ -9,7 +9,10 @@ from pathlib import Path
 
 import modal
 
-from generals_env.modal_runner import build_training_command
+from generals_env.modal_runner import (
+    build_training_command,
+    validate_modal_configuration,
+)
 
 
 APP_NAME = "equilibre-training"
@@ -45,15 +48,30 @@ training_volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
     cpu=8,
     memory=32768,
     timeout=24 * 60 * 60,
+    startup_timeout=20 * 60,
+    retries=modal.Retries(
+        max_retries=1, backoff_coefficient=2.0, initial_delay=10.0
+    ),
     volumes={VOLUME_ROOT: training_volume},
 )
-def train(mode: str, arguments: str, run_name: str) -> None:
+def train(
+    mode: str,
+    arguments: str,
+    run_name: str,
+    xla_memory_fraction: float,
+) -> None:
     run_dir = Path(VOLUME_ROOT) / "runs" / run_name
     (run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
     command = build_training_command(mode, arguments, str(run_dir))
     environment = os.environ.copy()
     environment["PYTHONPATH"] = REMOTE_SOURCE
-    environment.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    # Dedicated Modal GPUs benefit from one large allocation rather than many
+    # incremental CUDA allocations. Leave headroom for CUDA/XLA workspaces.
+    environment["XLA_PYTHON_CLIENT_PREALLOCATE"] = "true"
+    environment["XLA_PYTHON_CLIENT_MEM_FRACTION"] = str(xla_memory_fraction)
+    environment["JAX_COMPILATION_CACHE_DIR"] = str(run_dir / "jax_cache")
+    environment["JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"] = "1"
+    subprocess.run(["nvidia-smi", "-L"], check=True)
     print("Running:", " ".join(command), flush=True)
     try:
         subprocess.run(
@@ -72,7 +90,21 @@ def main(
     gpu: str = "L40S",
     run_name: str = "default",
     arguments: str = "",
+    cpu: float = 8.0,
+    memory: int = 32768,
+    timeout_hours: int = 24,
+    xla_memory_fraction: float = 0.90,
 ) -> None:
     if mode not in ("rl", "league"):
         raise ValueError("--mode must be 'rl' or 'league'")
-    train.with_options(gpu=gpu).remote(mode, arguments, run_name)
+    if not 0.5 <= xla_memory_fraction <= 0.95:
+        raise ValueError("--xla-memory-fraction must be between 0.5 and 0.95")
+    if not 1 <= timeout_hours <= 24:
+        raise ValueError("--timeout-hours must be between 1 and 24")
+    validate_modal_configuration(mode, gpu, arguments)
+    train.with_options(
+        gpu=gpu,
+        cpu=cpu,
+        memory=memory,
+        timeout=timeout_hours * 60 * 60,
+    ).remote(mode, arguments, run_name, xla_memory_fraction)

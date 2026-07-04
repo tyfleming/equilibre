@@ -1,4 +1,9 @@
-from generals_env.modal_runner import build_training_command
+import pytest
+
+from generals_env.modal_runner import (
+    build_training_command,
+    validate_modal_configuration,
+)
 
 
 def test_rl_modal_command_adds_persistent_checkpoint():
@@ -25,3 +30,13 @@ def test_league_runs_from_persistent_working_directory():
         "python", "/root/equilibre/train_league.py",
         "--steps", "10", "--no-resume",
     ]
+
+
+def test_modal_gpu_configuration_validation():
+    validate_modal_configuration("rl", "A100:2", "--precision bfloat16")
+    with pytest.raises(ValueError, match="one GPU request"):
+        validate_modal_configuration("rl", "H100,A100-80GB", "")
+    with pytest.raises(ValueError, match="one GPU"):
+        validate_modal_configuration("league", "A100:2", "")
+    with pytest.raises(ValueError, match="no native BF16"):
+        validate_modal_configuration("rl", "T4", "--precision bfloat16")
