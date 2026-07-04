@@ -143,6 +143,9 @@ start with `float32` on T4. L4/A100 users should benchmark `bfloat16`.
   --beam_width 4 \
   --action_branches 2 \
   --chance_branches 2 \
+  --checkpoint_dir checkpoints/train_state \
+  --checkpoint_keep 3 \
+  --resume \
   --no-distributed
 ```
 
@@ -184,6 +187,8 @@ start with `float32` on T4. L4/A100 users should benchmark `bfloat16`.
   --retire_min_games 8 \
   --max_exploiter_steps 500 \
   --historical_eval_count 4 \
+  --checkpoint_dir checkpoints/league_state \
+  --checkpoint_keep 3 \
   --league_agent_mode vectorized
 ```
 
@@ -244,6 +249,9 @@ global device count.
   --beam_width 4 \
   --action_branches 2 \
   --chance_branches 2 \
+  --checkpoint_dir checkpoints/train_state \
+  --checkpoint_keep 3 \
+  --resume \
   --no-distributed
 ```
 
@@ -310,6 +318,8 @@ cost-effective until league-level `pmap`/sharding is implemented.
   --retire_min_games 8 \
   --max_exploiter_steps 500 \
   --historical_eval_count 4 \
+  --checkpoint_dir checkpoints/league_state \
+  --checkpoint_keep 3 \
   --league_agent_mode host_sequential
 ```
 
@@ -382,9 +392,28 @@ use checkpoints and repeated detached runs for longer training.
 
 ## 8. Checkpoints and league lifecycle
 
-Single-policy training writes parameters to `--save_path`, but `train_rl.py`
-does not currently auto-load them. League training resumes compatible active
-checkpoints by default; use `--no-resume` for a fresh population.
+Both trainers write atomic, versioned full-state bundles under
+`--checkpoint_dir` and retain the newest `--checkpoint_keep` bundles. Each
+bundle contains:
+
+```text
+checkpoint_000000100/
+├── train_state.msgpack   # parameters, optimizer state, optimizer step
+├── runtime.msgpack       # environments, observations, carries, beliefs, RNG
+├── config.json           # shape-critical training configuration
+├── host_state.json       # host RNG state, including league opponent sampling
+├── metadata.json         # schema and JAX/Flax/Python versions
+└── league_stats.json     # league checkpoints only
+```
+
+`latest.json` is updated atomically only after the bundle is complete. Resume
+is enabled by default and rejects incompatible board, network, search, rollout,
+or topology settings. Use `--no-resume` for a fresh run. In multi-host training,
+each process writes its own runtime shard below `process_NNNN/` while process
+zero continues to write exported inference parameters to `--save_path`.
+
+`--save_path` remains a parameters-only export intended for inference and model
+distribution. Exact training continuation uses the full checkpoint bundle.
 
 League training maintains a Main Agent, Main Exploiter, League Exploiter, and
 immutable historical snapshots. PFSP samples opponents from the payoff matrix.
@@ -414,6 +443,9 @@ parameter shapes are reported and skipped.
 | `--trunk` | Compatibility flag; the recurrent trainer currently uses its fixed ConvGRU trunk. |
 | `--ent_coef` | Compatibility flag; currently not added separately to the EfficientZero loss. |
 | `--league_agent_mode` | `host_sequential` minimizes compiler RAM; `sequential` minimizes HBM inside one executable; `vectorized` favors high-memory GPU throughput. |
+| `--checkpoint_dir` | Root directory for atomic full-state checkpoint bundles. |
+| `--checkpoint_keep` | Number of versioned full checkpoints retained. |
+| `--resume` / `--no-resume` | Restore the latest compatible bundle or start fresh. |
 
 Changing board dimensions, features, attention mode, chance-code count, or
 auxiliary-head structure changes parameter shapes and invalidates old

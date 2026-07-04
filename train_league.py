@@ -13,6 +13,13 @@ from generals_env.league import LeagueManager
 from generals_env.env import State
 from generals_env.belief_tracker import BeliefState, BeliefTracker
 from generals_env.rl_network import hierarchical_log_probs
+from generals_env.checkpointing import CheckpointManager
+
+
+def _nested_tuple(value):
+    if isinstance(value, list):
+        return tuple(_nested_tuple(item) for item in value)
+    return value
 
 def save_params(params, path):
     bytes_data = flax.serialization.to_bytes(params)
@@ -128,6 +135,8 @@ def main():
             "RAM, use lax.map sequential execution, or vectorize all learners"
         ),
     )
+    parser.add_argument("--checkpoint_dir", type=str, default="checkpoints/league_state", help="Directory for full resumable league checkpoints")
+    parser.add_argument("--checkpoint_keep", type=int, default=3, help="Number of full league checkpoints to retain")
     
     args = parser.parse_args()
     
@@ -243,6 +252,25 @@ def main():
         enemy_troop_estimate=jnp.stack([single_beliefs.enemy_troop_estimate] * 3, axis=0)
     )
 
+    checkpoint_config = {
+        "height": args.height,
+        "width": args.width,
+        "features": args.features,
+        "attention": args.attention,
+        "precision": args.precision,
+        "num_chance_codes": args.num_chance_codes,
+        "num_candidates": args.num_candidates,
+        "depth": args.depth,
+        "search_mode": args.search_mode,
+        "steps_per_rollout": args.steps_per_rollout,
+        "num_envs": args.num_envs,
+        "league_agent_mode": args.league_agent_mode,
+    }
+    checkpoint_manager = CheckpointManager(
+        args.checkpoint_dir, keep=args.checkpoint_keep
+    )
+    outer_step = 0
+
     def train_population_device(
         states, env_states, env_obses, carry_states, beliefs, keys,
         opponent_params,
@@ -299,6 +327,31 @@ def main():
         league.register_checkpoint(
             checkpoint_name, elo_init=league.get_elo("MainAgent")
         )
+
+    runtime_template = {
+        "env_states": population_env_states,
+        "env_obses": population_env_obses,
+        "carry_states": population_carry_states,
+        "beliefs": population_beliefs,
+        "loop_key": loop_key,
+    }
+    if args.resume:
+        restored = checkpoint_manager.restore_latest(
+            population_state, runtime_template, checkpoint_config
+        )
+        if restored is not None:
+            population_state = restored["train_state"]
+            runtime = restored["runtime_state"]
+            population_env_states = runtime["env_states"]
+            population_env_obses = runtime["env_obses"]
+            population_carry_states = runtime["carry_states"]
+            population_beliefs = runtime["beliefs"]
+            loop_key = runtime["loop_key"]
+            random_state = restored["host_state"].get("league_rng_state")
+            if random_state is not None:
+                league_rng.setstate(_nested_tuple(random_state))
+            outer_step = restored["step"]
+            print(f"Resumed full league checkpoint at step {outer_step}")
     
     print("Compiling training steps (first rollout compilation)...")
     step_key, loop_key = jax.random.split(loop_key)
@@ -372,7 +425,7 @@ def main():
         )
 
     # Start loop
-    for step in range(1, args.steps + 1):
+    for step in range(outer_step + 1, args.steps + 1):
         main_state = tree_index(population_state, 0)
         exploiter_state = tree_index(population_state, 1)
         league_state = tree_index(population_state, 2)
@@ -564,6 +617,20 @@ def main():
             save_params(exploiter_state.params, "checkpoints/MainExploiter.params")
             save_params(league_state.params, "checkpoints/LeagueExploiter.params")
             print(f"Saved active agent checkpoints and registered '{ckpt_name}'.")
+            checkpoint_manager.save(
+                step,
+                population_state,
+                {
+                    "env_states": population_env_states,
+                    "env_obses": population_env_obses,
+                    "carry_states": population_carry_states,
+                    "beliefs": population_beliefs,
+                    "loop_key": loop_key,
+                },
+                checkpoint_config,
+                host_state={"league_rng_state": league_rng.getstate()},
+                extra_files={"league_stats.json": "league_stats.json"},
+            )
 
     # Save final parameters
     main_state = tree_index(population_state, 0)
@@ -572,6 +639,20 @@ def main():
     save_params(main_state.params, "checkpoints/MainAgent.params")
     save_params(exploiter_state.params, "checkpoints/MainExploiter.params")
     save_params(league_state.params, "checkpoints/LeagueExploiter.params")
+    checkpoint_manager.save(
+        args.steps,
+        population_state,
+        {
+            "env_states": population_env_states,
+            "env_obses": population_env_obses,
+            "carry_states": population_carry_states,
+            "beliefs": population_beliefs,
+            "loop_key": loop_key,
+        },
+        checkpoint_config,
+        host_state={"league_rng_state": league_rng.getstate()},
+        extra_files={"league_stats.json": "league_stats.json"},
+    )
     print("\nAlphaStar League Training Completed successfully!")
 
 if __name__ == "__main__":

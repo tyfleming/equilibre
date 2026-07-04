@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import flax
 from generals_env.rl_trainer import GeneralsPPOTrainer
 from generals_env.distributed import make_topology_plan
+from generals_env.checkpointing import CheckpointManager
 
 def save_params(params, path):
     """
@@ -50,6 +51,9 @@ def main():
     parser.add_argument("--coordinator_address", type=str, default=None, help="Manual JAX coordinator host:port")
     parser.add_argument("--num_processes", type=int, default=None, help="Manual distributed process count")
     parser.add_argument("--process_id", type=int, default=None, help="Manual zero-based distributed process id")
+    parser.add_argument("--checkpoint_dir", type=str, default="checkpoints/train_state", help="Directory for full resumable checkpoints")
+    parser.add_argument("--checkpoint_keep", type=int, default=3, help="Number of full checkpoints to retain")
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True, help="Resume the latest compatible full checkpoint")
     
     args = parser.parse_args()
 
@@ -187,6 +191,53 @@ def main():
         )
     else:
         env_states, env_obses = vmap_reset(reset_keys)
+
+    checkpoint_config = {
+        "height": args.height,
+        "width": args.width,
+        "features": args.features,
+        "attention": args.attention,
+        "precision": args.precision,
+        "num_chance_codes": args.num_chance_codes,
+        "num_candidates": args.num_candidates,
+        "depth": args.depth,
+        "search_mode": args.search_mode,
+        "steps_per_rollout": args.steps_per_rollout,
+        "global_num_envs": args.num_envs,
+        "process_count": topology.process_count,
+        "local_device_count": topology.local_device_count,
+    }
+    checkpoint_root = args.checkpoint_dir
+    if topology.process_count > 1:
+        checkpoint_root = os.path.join(
+            checkpoint_root, f"process_{topology.process_index:04d}"
+        )
+    checkpoint_manager = CheckpointManager(
+        checkpoint_root, keep=args.checkpoint_keep
+    )
+    outer_step = 0
+    runtime_template = {
+        "env_states": env_states,
+        "env_obses": env_obses,
+        "carry_states": carry_states,
+        "beliefs": beliefs,
+        "loop_key": loop_key,
+    }
+    if args.resume:
+        restored = checkpoint_manager.restore_latest(
+            train_state, runtime_template, checkpoint_config
+        )
+        if restored is not None:
+            train_state = restored["train_state"]
+            runtime = restored["runtime_state"]
+            env_states = runtime["env_states"]
+            env_obses = runtime["env_obses"]
+            carry_states = runtime["carry_states"]
+            beliefs = runtime["beliefs"]
+            loop_key = runtime["loop_key"]
+            outer_step = restored["step"]
+            if is_coordinator:
+                print(f"Resumed full checkpoint at step {outer_step}")
     
     # Warmup / Compile train_step
     if is_coordinator:
@@ -227,7 +278,7 @@ def main():
     
     log_start = time.time()
     log_step = 0
-    for step in range(1, args.steps + 1):
+    for step in range(outer_step + 1, args.steps + 1):
         step_key, loop_key = jax.random.split(loop_key)
         if topology.use_pmap:
             step_key = jax.random.split(step_key, topology.local_device_count)
@@ -256,6 +307,19 @@ def main():
         if is_coordinator and step % args.save_interval == 0:
             params = jax.tree_util.tree_map(lambda x: x[0], train_state.params) if topology.use_pmap else train_state.params
             save_params(params, args.save_path)
+        if step % args.save_interval == 0:
+            checkpoint_manager.save(
+                step,
+                train_state,
+                {
+                    "env_states": env_states,
+                    "env_obses": env_obses,
+                    "carry_states": carry_states,
+                    "beliefs": beliefs,
+                    "loop_key": loop_key,
+                },
+                checkpoint_config,
+            )
             
     jax.block_until_ready(train_state)
     t_total = time.time() - t_loop_start
@@ -270,6 +334,18 @@ def main():
     if is_coordinator:
         params = jax.tree_util.tree_map(lambda x: x[0], train_state.params) if topology.use_pmap else train_state.params
         save_params(params, args.save_path)
+    checkpoint_manager.save(
+        args.steps,
+        train_state,
+        {
+            "env_states": env_states,
+            "env_obses": env_obses,
+            "carry_states": carry_states,
+            "beliefs": beliefs,
+            "loop_key": loop_key,
+        },
+        checkpoint_config,
+    )
 
 if __name__ == "__main__":
     main()
