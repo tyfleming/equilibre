@@ -99,6 +99,10 @@ class GeneralsPPOTrainer:
         self.clip_eps = clip_eps
         self.reward_shaping_coef = reward_shaping_coef
         
+        # Safety checks
+        flat_size = num_envs * steps_per_rollout
+        assert batch_size <= flat_size, f"Batch size ({batch_size}) cannot be larger than total rollout size ({flat_size} = num_envs * steps_per_rollout)"
+        
         self.env = JaxGeneralsEnv(
             height=height,
             width=width,
