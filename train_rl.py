@@ -29,6 +29,8 @@ def main():
     parser.add_argument("--ent_coef", type=float, default=0.01, help="Entropy coefficient")
     parser.add_argument("--save_interval", type=int, default=100, help="Interval (steps) to save parameters")
     parser.add_argument("--save_path", type=str, default="checkpoints/generals_ppo.params", help="Path to save weights")
+    parser.add_argument("--reward_shaping_coef", type=float, default=1e-5, help="Weight for defensive reward shaping")
+    parser.add_argument("--offensive_shaping_coef", type=float, default=5e-5, help="Weight for offensive reward shaping")
     
     args = parser.parse_args()
     
@@ -57,7 +59,9 @@ def main():
         ent_coef=args.ent_coef,
         num_envs=args.num_envs,
         steps_per_rollout=args.steps_per_rollout,
-        batch_size=args.batch_size
+        batch_size=args.batch_size,
+        reward_shaping_coef=args.reward_shaping_coef,
+        offensive_shaping_coef=args.offensive_shaping_coef
     )
 
     # Initialize RNG keys

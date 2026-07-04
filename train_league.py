@@ -102,6 +102,8 @@ def main():
     parser.add_argument("--batch_size", type=int, default=64, help="SGD batch size")
     parser.add_argument("--mountains", type=int, default=28, help="Number of mountains")
     parser.add_argument("--cities", type=int, default=12, help="Number of neutral cities")
+    parser.add_argument("--reward_shaping_coef", type=float, default=1e-5, help="Weight for defensive reward shaping")
+    parser.add_argument("--offensive_shaping_coef", type=float, default=5e-5, help="Weight for offensive reward shaping")
     
     args = parser.parse_args()
     
@@ -123,7 +125,9 @@ def main():
         num_cities=args.cities,
         num_envs=args.num_envs,
         steps_per_rollout=args.steps_per_rollout,
-        batch_size=args.batch_size
+        batch_size=args.batch_size,
+        reward_shaping_coef=args.reward_shaping_coef,
+        offensive_shaping_coef=args.offensive_shaping_coef
     )
     
     # Initialize rng keys

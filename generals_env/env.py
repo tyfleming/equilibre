@@ -19,6 +19,7 @@ class JaxGeneralsEnv:
         self.num_mountains = num_mountains
         self.num_cities = num_cities
         self.grid_size = height * width
+        self.win_bonus = 20.0
 
     def reset(self, key: jnp.ndarray) -> Tuple[State, Dict[int, jnp.ndarray]]:
         key_gen0, key_gen1, key_mountains, key_cities, key_next = jax.random.split(key, 5)
@@ -372,12 +373,18 @@ class JaxGeneralsEnv:
         r0 = 0.01 * (new_tiles_0 - old_tiles_0)
         r1 = 0.01 * (new_tiles_1 - old_tiles_1)
         
-        # Reward for winning
-        r0 = r0 + jnp.where(winner == 0, 10.0, 0.0)
-        r0 = r0 - jnp.where(winner == 1, 10.0, 0.0)
+        # City Capture Reward: detect if a neutral city was captured
+        captured_by_0 = (state.grid_types == 2) & (state.grid_owners == -1) & (grid_owners == 0)
+        captured_by_1 = (state.grid_types == 2) & (state.grid_owners == -1) & (grid_owners == 1)
+        r0 = r0 + 0.5 * jnp.sum(captured_by_0)
+        r1 = r1 + 0.5 * jnp.sum(captured_by_1)
         
-        r1 = r1 + jnp.where(winner == 1, 10.0, 0.0)
-        r1 = r1 - jnp.where(winner == 0, 10.0, 0.0)
+        # Reward for winning
+        r0 = r0 + jnp.where(winner == 0, self.win_bonus, 0.0)
+        r0 = r0 - jnp.where(winner == 1, self.win_bonus, 0.0)
+        
+        r1 = r1 + jnp.where(winner == 1, self.win_bonus, 0.0)
+        r1 = r1 - jnp.where(winner == 0, self.win_bonus, 0.0)
         
         # Time penalty to encourage fast wins
         r0 = r0 - 0.001

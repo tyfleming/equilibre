@@ -67,6 +67,40 @@ def compute_defensive_potential(state: State, height: int, width: int) -> jnp.nd
     
     return jnp.stack([pot0, pot1])
 
+def compute_offensive_potential(state: State, height: int, width: int) -> jnp.ndarray:
+    """
+    Computes offensive clustering potential for both players.
+    Rewards clustering owned troops near the opponent's general.
+    """
+    # Find generals
+    g0_mask = state.grid_types == 3
+    g1_mask = state.grid_types == 4
+    
+    # Grid coordinates
+    r_coords = jnp.arange(height)[:, None]
+    c_coords = jnp.arange(width)[None, :]
+    
+    # Safe coordinates: fallback to (0,0) if general not found
+    g0_r = jnp.where(g0_mask.any(), jnp.argmax(g0_mask.any(axis=1)), 0)
+    g0_c = jnp.where(g0_mask.any(), jnp.argmax(g0_mask.any(axis=0)), 0)
+    
+    g1_r = jnp.where(g1_mask.any(), jnp.argmax(g1_mask.any(axis=1)), 0)
+    g1_c = jnp.where(g1_mask.any(), jnp.argmax(g1_mask.any(axis=0)), 0)
+    
+    # Distance grids
+    dist0 = jnp.abs(r_coords - g0_r) + jnp.abs(c_coords - g0_c)
+    dist1 = jnp.abs(r_coords - g1_r) + jnp.abs(c_coords - g1_c)
+    
+    # Exponential decay weights (decay factor 0.3 for wider offensive range)
+    weight0 = jnp.exp(-0.3 * dist0)
+    weight1 = jnp.exp(-0.3 * dist1)
+    
+    # Potentials: owned troops close to ENEMY general
+    pot0 = jnp.sum((state.grid_owners == 0) * state.grid_troops * weight1)
+    pot1 = jnp.sum((state.grid_owners == 1) * state.grid_troops * weight0)
+    
+    return jnp.stack([pot0, pot1])
+
 class GeneralsPPOTrainer:
     def __init__(
         self,
@@ -84,7 +118,8 @@ class GeneralsPPOTrainer:
         steps_per_rollout: int = 128,
         ppo_epochs: int = 4,
         batch_size: int = 256,
-        reward_shaping_coef: float = 1e-4, # weight for defensive potential
+        reward_shaping_coef: float = 1e-5, # weight for defensive potential
+        offensive_shaping_coef: float = 5e-5, # weight for offensive potential
     ):
         self.height = height
         self.width = width
@@ -98,6 +133,7 @@ class GeneralsPPOTrainer:
         self.vf_coef = vf_coef
         self.clip_eps = clip_eps
         self.reward_shaping_coef = reward_shaping_coef
+        self.offensive_shaping_coef = offensive_shaping_coef
         
         # Safety checks
         flat_size = num_envs * steps_per_rollout
@@ -179,12 +215,16 @@ class GeneralsPPOTrainer:
         # Pass a split random key for potential environment stochasticity
         state_next, obs_next, rewards, dones, info = self.env.step(state, env_actions)
         
-        # Shape rewards with Defensive Clustering Potential
-        potentials_before = compute_defensive_potential(state, self.height, self.width)
-        potentials_after = compute_defensive_potential(state_next, self.height, self.width)
-        potential_delta = potentials_after - potentials_before
+        # Shape rewards with Defensive and Offensive Potentials
+        potentials_def_before = compute_defensive_potential(state, self.height, self.width)
+        potentials_def_after = compute_defensive_potential(state_next, self.height, self.width)
+        potential_def_delta = potentials_def_after - potentials_def_before
         
-        shaped_rewards = rewards + self.reward_shaping_coef * potential_delta
+        potentials_off_before = compute_offensive_potential(state, self.height, self.width)
+        potentials_off_after = compute_offensive_potential(state_next, self.height, self.width)
+        potential_off_delta = potentials_off_after - potentials_off_before
+        
+        shaped_rewards = rewards + self.reward_shaping_coef * potential_def_delta + self.offensive_shaping_coef * potential_off_delta
         
         # If env is done, we reset it automatically using key in state
         # In JAX RL, auto-reset is standard to keep the shapes static
