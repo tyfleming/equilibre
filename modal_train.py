@@ -5,20 +5,26 @@ Run `modal run modal_train.py --help` for the local entrypoint options.
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import modal
-
-from generals_env.modal_runner import (
-    build_training_command,
-    validate_modal_configuration,
-)
-
 
 APP_NAME = "equilibre-training"
 VOLUME_NAME = "equilibre-training"
 REMOTE_SOURCE = "/root/equilibre"
 VOLUME_ROOT = "/data"
+
+# Modal imports this entrypoint as /root/modal_train.py, while the complete
+# project is mounted below /root/equilibre. Make the package importable during
+# container module initialization, before the training subprocess is started.
+if REMOTE_SOURCE not in sys.path:
+    sys.path.insert(0, REMOTE_SOURCE)
+
+from generals_env.modal_runner import (  # noqa: E402
+    build_training_command,
+    validate_modal_configuration,
+)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")

@@ -1,4 +1,5 @@
 import pytest
+import runpy
 
 from generals_env.modal_runner import (
     build_training_command,
@@ -40,3 +41,9 @@ def test_modal_gpu_configuration_validation():
         validate_modal_configuration("league", "A100:2", "")
     with pytest.raises(ValueError, match="no native BF16"):
         validate_modal_configuration("rl", "T4", "--precision bfloat16")
+
+
+def test_modal_entrypoint_imports_from_workspace():
+    namespace = runpy.run_path("modal_train.py", run_name="modal_train_test")
+    assert namespace["REMOTE_SOURCE"] == "/root/equilibre"
+    assert callable(namespace["build_training_command"])
