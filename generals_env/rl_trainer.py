@@ -70,10 +70,10 @@ def compute_defensive_potential(state: State, height: int, width: int) -> jnp.nd
 class GeneralsPPOTrainer:
     def __init__(
         self,
-        height: int = 15,
-        width: int = 15,
-        num_mountains: int = 20,
-        num_cities: int = 8,
+        height: int = 18,
+        width: int = 18,
+        num_mountains: int = 28,
+        num_cities: int = 12,
         learning_rate: float = 2.5e-4,
         ent_coef: float = 0.01,
         vf_coef: float = 0.5,

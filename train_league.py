@@ -73,16 +73,16 @@ def run_evaluation_match(trainer, p0_params, p1_params, key) -> Tuple[int, int, 
 
 def main():
     parser = argparse.ArgumentParser(description="AlphaStar-style League Trainer for Generals.io")
-    parser.add_argument("--height", type=int, default=8, help="Grid height")
-    parser.add_argument("--width", type=int, default=8, help="Grid width")
+    parser.add_argument("--height", type=int, default=18, help="Grid height")
+    parser.add_argument("--width", type=int, default=18, help="Grid width")
     parser.add_argument("--steps", type=int, default=100, help="Total training steps")
     parser.add_argument("--save_interval", type=int, default=20, help="Interval to save checkpoints")
     parser.add_argument("--eval_interval", type=int, default=10, help="Interval to run evaluation duels")
     parser.add_argument("--num_envs", type=int, default=4, help="Number of parallel environments")
     parser.add_argument("--steps_per_rollout", type=int, default=32, help="PPO rollout step length")
     parser.add_argument("--batch_size", type=int, default=64, help="SGD batch size")
-    parser.add_argument("--mountains", type=int, default=8, help="Number of mountains")
-    parser.add_argument("--cities", type=int, default=3, help="Number of neutral cities")
+    parser.add_argument("--mountains", type=int, default=28, help="Number of mountains")
+    parser.add_argument("--cities", type=int, default=12, help="Number of neutral cities")
     
     args = parser.parse_args()
     

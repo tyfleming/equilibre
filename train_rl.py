@@ -17,10 +17,10 @@ def save_params(params, path):
 
 def main():
     parser = argparse.ArgumentParser(description="JAX-native Reinforcement Learning Trainer for Generals.io")
-    parser.add_argument("--height", type=int, default=15, help="Grid height")
-    parser.add_argument("--width", type=int, default=15, help="Grid width")
-    parser.add_argument("--mountains", type=int, default=20, help="Number of mountains")
-    parser.add_argument("--cities", type=int, default=8, help="Number of neutral cities")
+    parser.add_argument("--height", type=int, default=18, help="Grid height")
+    parser.add_argument("--width", type=int, default=18, help="Grid width")
+    parser.add_argument("--mountains", type=int, default=28, help="Number of mountains")
+    parser.add_argument("--cities", type=int, default=12, help="Number of neutral cities")
     parser.add_argument("--num_envs", type=int, default=16, help="Number of parallel environments")
     parser.add_argument("--steps_per_rollout", type=int, default=128, help="PPO rollout step length")
     parser.add_argument("--steps", type=int, default=1000, help="Total training steps")

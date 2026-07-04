@@ -13,7 +13,7 @@ class State(NamedTuple):
     key: jnp.ndarray          # jax.random.PRNGKey
 
 class JaxGeneralsEnv:
-    def __init__(self, height: int = 15, width: int = 15, num_mountains: int = 20, num_cities: int = 8):
+    def __init__(self, height: int = 18, width: int = 18, num_mountains: int = 28, num_cities: int = 12):
         self.height = height
         self.width = width
         self.num_mountains = num_mountains
@@ -75,18 +75,30 @@ class JaxGeneralsEnv:
         grid_owners = grid_owners.at[g1_r, g1_c].set(1)
         grid_types = grid_types.at[g1_r, g1_c].set(4)
         
+        # Sample actual counts for mountains and cities dynamically at each reset
+        key_m_count, key_c_count, key_cities_init = jax.random.split(key_cities, 3)
+        active_mountains = jax.random.randint(key_m_count, (), 18, self.num_mountains + 1)
+        active_cities = jax.random.randint(key_c_count, (), 8, self.num_cities + 1)
+        
+        m_active_mask = jnp.arange(self.num_mountains) < active_mountains
+        c_active_mask = jnp.arange(self.num_cities) < active_cities
+        
         # Place Mountains (impassable, type 1)
         m_r = mountain_indices // self.width
         m_c = mountain_indices % self.width
-        grid_types = grid_types.at[m_r, m_c].set(1)
+        m_types = jnp.where(m_active_mask, 1, grid_types[m_r, m_c])
+        grid_types = grid_types.at[m_r, m_c].set(m_types)
         
         # Place Cities (neutral, type 2, initial defense 40-50 troops)
         c_r = city_indices // self.width
         c_c = city_indices % self.width
-        grid_types = grid_types.at[c_r, c_c].set(2)
+        c_types = jnp.where(c_active_mask, 2, grid_types[c_r, c_c])
+        grid_types = grid_types.at[c_r, c_c].set(c_types)
+        
         # Random initial defense for each city between 40 and 50
-        city_defense = jax.random.randint(key_cities, (self.num_cities,), 40, 51)
-        grid_troops = grid_troops.at[c_r, c_c].set(city_defense)
+        city_defense = jax.random.randint(key_cities_init, (self.num_cities,), 40, 51)
+        c_troops = jnp.where(c_active_mask, city_defense, grid_troops[c_r, c_c])
+        grid_troops = grid_troops.at[c_r, c_c].set(c_troops)
         
         state = State(
             grid_troops=grid_troops,
