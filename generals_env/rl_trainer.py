@@ -30,11 +30,42 @@ class Transition(NamedTuple):
     enemy_owner_targets: jnp.ndarray # (2, H, W), training only
     opponent_option_targets: jnp.ndarray # (2,), training only
     learner_player: jnp.ndarray # scalar seat assigned to the learner
+    territory_advantages: jnp.ndarray # (2,) authoritative diagnostic only
+    troop_advantages: jnp.ndarray # (2,) authoritative diagnostic only
 
 class TrainState(NamedTuple):
     params: Any
     opt_state: Any
     step: int
+
+
+class TrainingMetrics(NamedTuple):
+    total_loss: jnp.ndarray
+    policy_loss: jnp.ndarray
+    value_loss: jnp.ndarray
+    consistency_loss: jnp.ndarray
+    prefix_loss: jnp.ndarray
+    auxiliary_loss: jnp.ndarray
+    chance_entropy: jnp.ndarray
+    chance_effective_codes: jnp.ndarray
+    grad_norm: jnp.ndarray
+    parameter_norm: jnp.ndarray
+    update_norm: jnp.ndarray
+    update_to_parameter_ratio: jnp.ndarray
+    learning_rate: jnp.ndarray
+    policy_entropy: jnp.ndarray
+    value_mean: jnp.ndarray
+    value_target_mae: jnp.ndarray
+    search_entropy: jnp.ndarray
+    search_max_probability: jnp.ndarray
+    search_value_delta: jnp.ndarray
+    invalid_action_rate: jnp.ndarray
+    half_move_rate: jnp.ndarray
+    episode_end_rate: jnp.ndarray
+    learner_player1_fraction: jnp.ndarray
+    option_entropy: jnp.ndarray
+    territory_advantage: jnp.ndarray
+    troop_advantage: jnp.ndarray
 
 def decode_flat_action(flat_action: jnp.ndarray, height: int, width: int) -> jnp.ndarray:
     """
@@ -138,6 +169,7 @@ class GeneralsPPOTrainer:
         self.ppo_epochs = ppo_epochs
         self.batch_size = batch_size
         self.gamma = gamma
+        self.learning_rate = learning_rate
         self.gae_lambda = gae_lambda
         self.ent_coef = ent_coef
         self.vf_coef = vf_coef
@@ -328,6 +360,16 @@ class GeneralsPPOTrainer:
         )
         strategic_options = composite_actions // (self.height * self.width * 8)
         opponent_option_targets = strategic_options[::-1]
+        owned_cells = jnp.stack([
+            jnp.sum(state.grid_owners == 0),
+            jnp.sum(state.grid_owners == 1),
+        ]).astype(jnp.float32)
+        owned_troops = jnp.stack([
+            jnp.sum(jnp.where(state.grid_owners == 0, state.grid_troops, 0)),
+            jnp.sum(jnp.where(state.grid_owners == 1, state.grid_troops, 0)),
+        ]).astype(jnp.float32)
+        territory_advantages = owned_cells - owned_cells[::-1]
+        troop_advantages = owned_troops - owned_troops[::-1]
         
         # 4. Step environment
         state_next, obs_next, rewards, dones, info = self.env.step(state, env_actions)
@@ -420,6 +462,8 @@ class GeneralsPPOTrainer:
             enemy_owner_targets=enemy_owner_targets,
             opponent_option_targets=opponent_option_targets,
             learner_player=learner_player,
+            territory_advantages=territory_advantages,
+            troop_advantages=troop_advantages,
         )
         
         return state_next, obs_next, next_carry_states, next_beliefs, transition
@@ -629,6 +673,10 @@ class GeneralsPPOTrainer:
             (*action_masks.shape, 2),
         ).reshape(B, U, P, self.height, self.width, 4, 2)
         joint_log_probs = hierarchical_log_probs(policy_logits, full_masks)
+        joint_probabilities = jnp.exp(joint_log_probs)
+        model_policy_entropy = -jnp.sum(
+            joint_probabilities * joint_log_probs, axis=-1
+        ).mean()
         candidate_log_probs = jnp.take_along_axis(
             joint_log_probs, search_candidates, axis=-1
         )
@@ -709,9 +757,15 @@ class GeneralsPPOTrainer:
             prefix_loss = 0.5 * jnp.sum(
                 jnp.sum(posterior * prefix_errors, axis=-1) * valid
             ) / denominator
+            chance_probabilities = jax.nn.softmax(chance_logits, axis=-1)
+            chance_entropy = -jnp.sum(
+                chance_probabilities
+                * jax.nn.log_softmax(chance_logits, axis=-1), axis=-1
+            ).mean()
         else:
             consistency_loss = jnp.asarray(0.0)
             prefix_loss = jnp.asarray(0.0)
+            chance_entropy = jnp.asarray(0.0)
 
         auxiliary_loss = jnp.asarray(0.0)
         if enemy_general_targets is not None:
@@ -741,7 +795,11 @@ class GeneralsPPOTrainer:
             + 0.1 * consistency_loss + 0.1 * prefix_loss
             + 0.05 * auxiliary_loss
         )
-        return total, (pi_loss, vf_loss, consistency_loss, prefix_loss)
+        return total, (
+            pi_loss, vf_loss, consistency_loss, prefix_loss,
+            auxiliary_loss, chance_entropy,
+            model_policy_entropy,
+        )
 
     def compute_advantages(
         self,
@@ -834,20 +892,29 @@ class GeneralsPPOTrainer:
             if self.axis_name is not None:
                 grads = jax.lax.pmean(grads, axis_name=self.axis_name)
                 loss = jax.lax.pmean(loss, axis_name=self.axis_name)
+                aux = jax.tree_util.tree_map(
+                    lambda value: jax.lax.pmean(value, axis_name=self.axis_name),
+                    aux,
+                )
             
             # Apply gradient updates
             updates, new_opt_state = self.tx.update(grads, state_val.opt_state, state_val.params)
             new_params = optax.apply_updates(state_val.params, updates)
+            grad_norm = optax.tree.norm(grads)
+            parameter_norm = optax.tree.norm(state_val.params)
+            update_norm = optax.tree.norm(updates)
             
             new_state = TrainState(
                 params=new_params,
                 opt_state=new_opt_state,
                 step=state_val.step + 1
             )
-            return new_state, loss
+            return new_state, jnp.stack((
+                loss, *aux, grad_norm, parameter_norm, update_norm,
+            ))
             
         new_state, losses = jax.lax.scan(batch_step, train_state, jnp.arange(num_batches))
-        return new_state, losses.mean()
+        return new_state, losses.mean(axis=0)
 
     def train_step(
         self,
@@ -954,10 +1021,14 @@ class GeneralsPPOTrainer:
         epoch_keys = jax.random.split(update_key, self.ppo_epochs)
         
         def epoch_step(carry_state, epoch_key):
-            new_state, loss = self.update_epoch(carry_state, transitions, next_carry_states, epoch_key)
-            return new_state, loss
+            new_state, metrics = self.update_epoch(
+                carry_state, transitions, next_carry_states, epoch_key
+            )
+            return new_state, metrics
             
-        updated_state, losses = jax.lax.scan(epoch_step, train_state, epoch_keys)
+        updated_state, optimization_metrics = jax.lax.scan(
+            epoch_step, train_state, epoch_keys
+        )
         if self.learner_player_only:
             learner_rewards = transitions.rewards[
                 :, jnp.arange(self.num_envs), learner_players
@@ -967,5 +1038,91 @@ class GeneralsPPOTrainer:
             mean_reward = transitions.rewards.mean()
         if self.axis_name is not None:
             mean_reward = jax.lax.pmean(mean_reward, axis_name=self.axis_name)
-        
-        return updated_state, next_states, next_obses, next_carry, next_bel, losses.mean(), mean_reward
+
+        optimization_metrics = optimization_metrics.mean(axis=0)
+        probabilities = jnp.maximum(transitions.search_policy, 1e-8)
+        search_entropy = -jnp.sum(
+            probabilities * jnp.log(probabilities), axis=-1
+        ).mean()
+        search_max_probability = transitions.search_policy.max(axis=-1).mean()
+        search_value_delta = jnp.abs(
+            transitions.search_values - transitions.values
+        ).mean()
+        action_indices = transitions.actions // 2
+        selected_validity = jnp.take_along_axis(
+            transitions.action_masks,
+            action_indices[..., None], axis=-1,
+        ).squeeze(-1)
+        invalid_action_rate = 1.0 - selected_validity.astype(jnp.float32).mean()
+        half_move_rate = (transitions.actions % 2).astype(jnp.float32).mean()
+        episode_end_rate = transitions.dones.astype(jnp.float32).mean()
+        learner_player1_fraction = learner_players.astype(jnp.float32).mean()
+        metric_options = transitions.options
+        if self.learner_player_only:
+            metric_options = transitions.options[
+                :, jnp.arange(self.num_envs), learner_players
+            ]
+        strategic_options = metric_options // (self.height * self.width * 8)
+        option_probabilities = jax.nn.one_hot(
+            strategic_options, 4
+        ).reshape(-1, 4).mean(axis=0)
+        option_entropy = -jnp.sum(
+            option_probabilities * jnp.log(option_probabilities + 1e-8)
+        )
+        if self.learner_player_only:
+            learner_territory = transitions.territory_advantages[
+                :, jnp.arange(self.num_envs), learner_players
+            ]
+            learner_troops = transitions.troop_advantages[
+                :, jnp.arange(self.num_envs), learner_players
+            ]
+            territory_advantage = learner_territory.mean()
+            troop_advantage = learner_troops.mean()
+        else:
+            territory_advantage = transitions.territory_advantages.mean()
+            troop_advantage = transitions.troop_advantages.mean()
+        policy_entropy = optimization_metrics[7]
+        value_mean = transitions.values.mean()
+        value_target_mae = jnp.abs(
+            transitions.values - transitions.search_values
+        ).mean()
+        metrics = TrainingMetrics(
+            total_loss=optimization_metrics[0],
+            policy_loss=optimization_metrics[1],
+            value_loss=optimization_metrics[2],
+            consistency_loss=optimization_metrics[3],
+            prefix_loss=optimization_metrics[4],
+            auxiliary_loss=optimization_metrics[5],
+            chance_entropy=optimization_metrics[6],
+            chance_effective_codes=jnp.exp(optimization_metrics[6]),
+            grad_norm=optimization_metrics[8],
+            parameter_norm=optimization_metrics[9],
+            update_norm=optimization_metrics[10],
+            update_to_parameter_ratio=(
+                optimization_metrics[10]
+                / (optimization_metrics[9] + 1e-8)
+            ),
+            learning_rate=jnp.asarray(self.learning_rate),
+            policy_entropy=policy_entropy,
+            value_mean=value_mean,
+            value_target_mae=value_target_mae,
+            search_entropy=search_entropy,
+            search_max_probability=search_max_probability,
+            search_value_delta=search_value_delta,
+            invalid_action_rate=invalid_action_rate,
+            half_move_rate=half_move_rate,
+            episode_end_rate=episode_end_rate,
+            learner_player1_fraction=learner_player1_fraction,
+            option_entropy=option_entropy,
+            territory_advantage=territory_advantage,
+            troop_advantage=troop_advantage,
+        )
+        if self.axis_name is not None:
+            metrics = jax.tree_util.tree_map(
+                lambda value: jax.lax.pmean(value, axis_name=self.axis_name),
+                metrics,
+            )
+        return (
+            updated_state, next_states, next_obses, next_carry, next_bel,
+            metrics.total_loss, mean_reward, metrics,
+        )

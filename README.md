@@ -537,6 +537,14 @@ plugin is installed.
 
 ## 11. Dashboard and CLI reference
 
+Structured `training_logs` entries include per-agent loss components, gradient,
+parameter and update norms, chance/search/option entropy, value calibration,
+search-value improvement, invalid and half-move rates, terminal frequency,
+seat balance, and troop/territory advantage. League state additionally tracks
+opponent exposure, paired-seat results, payoff coverage, generations, retirement
+Elo, generation age, evaluated games, matches, and lifecycle reasons. Metrics
+are reduced on-device and transferred only at `--log_interval`.
+
 ```bash
 PYTHONPATH=. uv run python server.py
 ```

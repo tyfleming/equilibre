@@ -23,6 +23,7 @@ htmlcov/
 # Local data & logs
 league_stats.json
 *.log
+modal-results/
 
 # Heavy Media recordings (macOS formatting clips, etc.)
 *.mov

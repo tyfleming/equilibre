@@ -84,6 +84,26 @@ def test_retirement_archives_payoffs_and_resets_generation(tmp_path):
     assert restored.stats["lifecycle_events"][-1]["snapshot"] == (
         "MainExploiter_v0_50"
     )
+    event = restored.stats["lifecycle_events"][-1]
+    assert event["retired_elo"] == 1300.0
+    assert event["age_steps"] == 50
+    assert event["evaluated_games"] == 1
+
+
+def test_structured_metrics_exposure_and_seat_diagnostics(tmp_path):
+    league = make_league(tmp_path)
+    league.log_training_step(
+        3, 1.0, 2.0, 3.0, 0.1, 0.2, 0.3,
+        metrics={"MainAgent": {"grad_norm": 0.5}},
+        opponents={"MainAgent": "snapshot_1"},
+        generations={"MainAgent": 2},
+    )
+    league.log_match("MainAgent", "snapshot_1", 0, 12, 20, 10)
+    entry = league.stats["training_logs"][-1]
+    assert entry["metrics"]["MainAgent"]["grad_norm"] == 0.5
+    assert league.stats["opponent_exposure"]["MainAgent"]["snapshot_1"] == 1
+    assert league.stats["seat_results"]["player0_wins"] == 1
+    assert league.stats["seat_results"]["total_turns"] == 12
 
 
 def test_cross_population_evaluation_schedule(tmp_path):

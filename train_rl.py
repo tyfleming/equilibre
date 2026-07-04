@@ -282,25 +282,37 @@ def main():
         step_key, loop_key = jax.random.split(loop_key)
         if topology.use_pmap:
             step_key = jax.random.split(step_key, topology.local_device_count)
-        train_state, env_states, env_obses, carry_states, beliefs, loss, mean_reward = jitted_train_step(
+        train_state, env_states, env_obses, carry_states, beliefs, loss, mean_reward, metrics = jitted_train_step(
             train_state, env_states, env_obses, carry_states, beliefs, step_key
         )
 
         # Log status
         if is_coordinator and (step == 1 or step % 10 == 0):
-            jax.block_until_ready((loss, mean_reward))
+            jax.block_until_ready((loss, mean_reward, metrics))
             elapsed = time.time() - log_start
             completed = step - log_step
             sps = completed * args.num_envs * args.steps_per_rollout / elapsed
             shown_loss = loss[0] if topology.use_pmap else loss
             shown_reward = mean_reward[0] if topology.use_pmap else mean_reward
+            shown_metrics = jax.tree_util.tree_map(
+                lambda value: value[0] if topology.use_pmap else value,
+                metrics,
+            )
+            metric_dict = {
+                name: round(float(value), 6)
+                for name, value in shown_metrics._asdict().items()
+            }
             print(
                 f"Step {step:4d}/{args.steps} | "
                 f"Loss: {float(shown_loss):8.4f} | "
                 f"Mean Reward: {float(shown_reward):7.4f} | "
                 f"Env SPS: {sps:6.1f}"
             )
-            league.log_training_step(step, shown_loss, shown_loss, shown_loss, shown_reward, shown_reward, shown_reward)
+            league.log_training_step(
+                step, shown_loss, shown_loss, shown_loss,
+                shown_reward, shown_reward, shown_reward,
+                metrics={"MainAgent": metric_dict},
+            )
             log_start, log_step = time.time(), step
             
         # Save checkpoints

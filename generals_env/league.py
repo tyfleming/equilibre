@@ -28,6 +28,11 @@ class LeagueManager:
             "agents": {},
             "snapshots": {},
             "lifecycle_events": [],
+            "seat_results": {
+                "games": 0, "player0_wins": 0, "player1_wins": 0,
+                "draws": 0, "total_turns": 0,
+            },
+            "opponent_exposure": {},
         }
         self.load_stats()
 
@@ -43,6 +48,11 @@ class LeagueManager:
                 self.stats.setdefault("agents", {})
                 self.stats.setdefault("snapshots", {})
                 self.stats.setdefault("lifecycle_events", [])
+                self.stats.setdefault("seat_results", {
+                    "games": 0, "player0_wins": 0, "player1_wins": 0,
+                    "draws": 0, "total_turns": 0,
+                })
+                self.stats.setdefault("opponent_exposure", {})
             except Exception as e:
                 print(f"Error loading stats file: {e}. Reinitializing.")
                 self.save_stats()
@@ -108,6 +118,7 @@ class LeagueManager:
             raise KeyError(f"Unknown active agent: {name}")
         agent = self.stats["agents"][name]
         old_generation = int(agent.get("generation", 0))
+        generation_age = step - int(agent.get("last_reset_step", 0))
         retired_elo = self.get_elo(name)
         payoffs = self.stats.setdefault("payoffs", {})
         retired_payoffs = copy.deepcopy(payoffs.get(name, {}))
@@ -141,6 +152,12 @@ class LeagueManager:
             "step": step,
             "reason": reason,
             "generation": old_generation,
+            "retired_elo": retired_elo,
+            "age_steps": generation_age,
+            "evaluated_games": sum(
+                int(record.get("games", 0))
+                for record in retired_payoffs.values()
+            ),
         })
         self.save_stats()
 
@@ -273,6 +290,18 @@ class LeagueManager:
             "p1_troops": p1_troops
         }
         self.stats["matches"].append(match_log)
+        seats = self.stats.setdefault("seat_results", {
+            "games": 0, "player0_wins": 0, "player1_wins": 0,
+            "draws": 0, "total_turns": 0,
+        })
+        seats["games"] += 1
+        seats["total_turns"] += int(turns)
+        if winner == 0:
+            seats["player0_wins"] += 1
+        elif winner == 1:
+            seats["player1_wins"] += 1
+        else:
+            seats["draws"] += 1
         
         # Limit matches to last 100 to keep JSON size lightweight
         if len(self.stats["matches"]) > 100:
@@ -280,18 +309,35 @@ class LeagueManager:
             
         self.save_stats()
 
-    def log_training_step(self, step: int, loss_m: float, loss_e: float, loss_l: float, rew_m: float, rew_e: float, rew_l: float):
+    def log_training_step(
+        self, step: int, loss_m: float, loss_e: float, loss_l: float,
+        rew_m: float, rew_e: float, rew_l: float,
+        metrics: Dict[str, Any] = None,
+        opponents: Dict[str, str] = None,
+        generations: Dict[str, int] = None,
+    ):
         if "training_logs" not in self.stats:
             self.stats["training_logs"] = []
-        self.stats["training_logs"].append({
+        entry = {
             "step": step,
             "loss_m": round(float(loss_m), 4),
             "loss_e": round(float(loss_e), 4),
             "loss_l": round(float(loss_l), 4),
             "rew_m": round(float(rew_m), 4),
             "rew_e": round(float(rew_e), 4),
-            "rew_l": round(float(rew_l), 4)
-        })
+            "rew_l": round(float(rew_l), 4),
+        }
+        if metrics is not None:
+            entry["metrics"] = metrics
+        if opponents is not None:
+            entry["opponents"] = opponents
+            exposure = self.stats.setdefault("opponent_exposure", {})
+            for learner, opponent in opponents.items():
+                learner_counts = exposure.setdefault(learner, {})
+                learner_counts[opponent] = learner_counts.get(opponent, 0) + 1
+        if generations is not None:
+            entry["generations"] = generations
+        self.stats["training_logs"].append(entry)
         
         # Limit logs to last 1000 items
         if len(self.stats["training_logs"]) > 1000:

@@ -47,13 +47,14 @@ def test_ez_train_step_integration():
     jitted_train_step = jax.jit(trainer.train_step, donate_argnums=(0, 1, 2, 3, 4))
     
     print("Compiling BSV-EZ train_step to XLA JIT...")
-    new_train_state, next_env_states, next_env_obses, next_carry_states, next_beliefs, loss, mean_reward = jitted_train_step(
+    new_train_state, next_env_states, next_env_obses, next_carry_states, next_beliefs, loss, mean_reward, metrics = jitted_train_step(
         train_state, env_states, env_obses, carry_states, single_beliefs, k_train
     )
     
     jax.block_until_ready((new_train_state, loss))
     print(f"JIT Compile & Step Complete! Loss = {float(loss):.4f}, Mean Reward = {float(mean_reward):.4f}")
     assert jnp.isfinite(loss), "BSV-EZ training loss is not finite!"
+    assert all(jnp.isfinite(value) for value in jax.tree_util.tree_leaves(metrics))
     
     print("✓ BSV-EZ Train Step Integration Smoke Test Passed Successfully!")
 

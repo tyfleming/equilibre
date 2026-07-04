@@ -44,6 +44,7 @@ def test_modal_gpu_configuration_validation():
 
 
 def test_modal_entrypoint_imports_from_workspace():
+    pytest.importorskip("modal")
     namespace = runpy.run_path("modal_train.py", run_name="modal_train_test")
     assert namespace["REMOTE_SOURCE"] == "/root/equilibre"
     assert callable(namespace["build_training_command"])

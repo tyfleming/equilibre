@@ -509,9 +509,10 @@ def main():
                 population_beliefs,
                 losses,
                 rewards,
+                training_metrics,
             ) = tuple(stack_tree(*items) for items in zip(*learner_outputs))
         else:
-            population_state, population_env_states, population_env_obses, population_carry_states, population_beliefs, losses, rewards = population_train_step(
+            population_state, population_env_states, population_env_obses, population_carry_states, population_beliefs, losses, rewards, training_metrics = population_train_step(
                 population_state,
                 population_env_states,
                 population_env_obses,
@@ -526,8 +527,34 @@ def main():
         # Converting metrics to Python synchronizes the accelerator. Keep that
         # and the JSON write off the hot path between logging intervals.
         if step == 1 or step % args.log_interval == 0:
-            jax.block_until_ready((loss_m, loss_e, loss_l, rew_m, rew_e, rew_l))
-            league.log_training_step(step, loss_m, loss_e, loss_l, rew_m, rew_e, rew_l)
+            jax.block_until_ready((
+                loss_m, loss_e, loss_l, rew_m, rew_e, rew_l,
+                training_metrics,
+            ))
+            metric_names = (
+                "MainAgent", "MainExploiter", "LeagueExploiter"
+            )
+            metric_payload = {}
+            for metric_index, metric_name in enumerate(metric_names):
+                selected_metrics = tree_index(training_metrics, metric_index)
+                metric_payload[metric_name] = {
+                    name: round(float(value), 6)
+                    for name, value in selected_metrics._asdict().items()
+                }
+            generations = {
+                name: int(league.stats["agents"][name]["generation"])
+                for name in metric_names
+            }
+            league.log_training_step(
+                step, loss_m, loss_e, loss_l, rew_m, rew_e, rew_l,
+                metrics=metric_payload,
+                opponents={
+                    "MainAgent": main_opponent,
+                    "MainExploiter": exploiter_opponent,
+                    "LeagueExploiter": league_opponent,
+                },
+                generations=generations,
+            )
             print(
                 f"Step {step:3d}/{args.steps} | "
                 f"Main Loss: {float(loss_m):6.3f} | "
