@@ -126,6 +126,9 @@ def main():
     parser.add_argument("--retire_min_games", type=int, default=8, help="Evaluated games required before strength retirement")
     parser.add_argument("--max_exploiter_steps", type=int, default=500, help="Force exploiter retirement after this many steps (0 disables)")
     parser.add_argument("--historical_eval_count", type=int, default=4, help="Historical policies sampled per evaluation (-1 means all)")
+    parser.add_argument("--training_history_count", type=int, default=16, help="Historical policies considered per training PFSP draw (-1 means all)")
+    parser.add_argument("--main_self_play_prob", type=float, default=0.2, help="Probability that Main trains against its current self")
+    parser.add_argument("--main_exploiter_prob", type=float, default=0.2, help="Probability that Main trains against an active exploiter")
     parser.add_argument(
         "--league_agent_mode",
         choices=("host_sequential", "sequential", "vectorized"),
@@ -139,6 +142,12 @@ def main():
     parser.add_argument("--checkpoint_keep", type=int, default=3, help="Number of full league checkpoints to retain")
     
     args = parser.parse_args()
+    if not 0.0 <= args.main_self_play_prob <= 1.0:
+        parser.error("--main_self_play_prob must be in [0, 1]")
+    if not 0.0 <= args.main_exploiter_prob <= 1.0:
+        parser.error("--main_exploiter_prob must be in [0, 1]")
+    if args.main_self_play_prob + args.main_exploiter_prob > 1.0:
+        parser.error("Main self-play and exploiter probabilities cannot exceed 1")
     
     os.makedirs("checkpoints", exist_ok=True)
     league = LeagueManager("league_stats.json")
@@ -265,6 +274,9 @@ def main():
         "steps_per_rollout": args.steps_per_rollout,
         "num_envs": args.num_envs,
         "league_agent_mode": args.league_agent_mode,
+        "training_history_count": args.training_history_count,
+        "main_self_play_prob": args.main_self_play_prob,
+        "main_exploiter_prob": args.main_exploiter_prob,
     }
     checkpoint_manager = CheckpointManager(
         args.checkpoint_dir, keep=args.checkpoint_keep
@@ -436,14 +448,33 @@ def main():
         }
         all_params = {**active_params, **historical_params}
 
-        main_candidates = [
-            "MainAgent", "MainExploiter", "LeagueExploiter", *checkpoint_pool
-        ]
-        main_opponent = league.sample_pfsp(
-            "MainAgent", main_candidates, league_rng
-        )
+        training_history = list(checkpoint_pool)
+        if (
+            args.training_history_count >= 0
+            and len(training_history) > args.training_history_count
+        ):
+            training_history = league_rng.sample(
+                training_history, args.training_history_count
+            )
+        opponent_draw = league_rng.random()
+        if opponent_draw < args.main_self_play_prob:
+            main_opponent = "MainAgent"
+        elif opponent_draw < (
+            args.main_self_play_prob + args.main_exploiter_prob
+        ):
+            main_opponent = league.sample_pfsp(
+                "MainAgent", ["MainExploiter", "LeagueExploiter"], league_rng
+            )
+        else:
+            main_opponent = league.sample_pfsp(
+                "MainAgent",
+                training_history or ["MainAgent"],
+                league_rng,
+            )
         exploiter_opponent = "MainAgent"
-        league_candidates = checkpoint_pool or ["MainAgent"]
+        league_candidates = [
+            "MainAgent", "MainExploiter", *training_history
+        ]
         league_opponent = league.sample_pfsp(
             "LeagueExploiter", league_candidates, league_rng
         )
@@ -454,9 +485,8 @@ def main():
             all_params[name] for name in opponent_names_for_training
         ])
 
-        # Opponent parameters can change between rollouts, so their recurrent
-        # state must not leak across different policies.
-        population_carry_states = population_carry_states.at[:, :, 1].set(0)
+        # Learner seats and opponents can change between rollouts. The trainer
+        # resets both recurrent streams before collecting the next trajectory.
         step_key, loop_key = jax.random.split(loop_key)
         population_keys = jax.random.split(step_key, 3)
         if args.league_agent_mode == "host_sequential":
@@ -532,19 +562,18 @@ def main():
                 league_rng,
                 max_historical=args.historical_eval_count,
             )
-            eval_keys = iter(jax.random.split(
-                eval_key, 2 * len(schedule)
-            ))
+            eval_keys = iter(jax.random.split(eval_key, len(schedule)))
             for left_name, right_name in schedule:
                 left_params = evaluation_params[left_name]
                 right_params = evaluation_params[right_name]
+                paired_key = next(eval_keys)
                 first = run_evaluation_match_python(
                     trainer, left_params, right_params,
-                    args.eval_steps, next(eval_keys)
+                    args.eval_steps, paired_key
                 )
                 second = run_evaluation_match_python(
                     trainer, right_params, left_params,
-                    args.eval_steps, next(eval_keys)
+                    args.eval_steps, paired_key
                 )
                 w, t, p0_t, p1_t = map(int, first)
                 left_score_first = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)

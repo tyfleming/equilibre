@@ -29,6 +29,7 @@ class Transition(NamedTuple):
     enemy_troop_targets: jnp.ndarray # (2, H, W), training only
     enemy_owner_targets: jnp.ndarray # (2, H, W), training only
     opponent_option_targets: jnp.ndarray # (2,), training only
+    learner_player: jnp.ndarray # scalar seat assigned to the learner
 
 class TrainState(NamedTuple):
     params: Any
@@ -46,6 +47,17 @@ def decode_flat_action(flat_action: jnp.ndarray, height: int, width: int) -> jnp
     col = rem % width
     row = rem // width
     return jnp.stack([row, col, direction, split], axis=-1)
+
+
+def select_player_axis(array: jnp.ndarray, players: jnp.ndarray) -> jnp.ndarray:
+    """Select a dynamic player from axis 2 of a [B, T, P, ...] tensor."""
+    batch, time = players.shape
+    selected = array[
+        jnp.arange(batch)[:, None],
+        jnp.arange(time)[None, :],
+        players.astype(jnp.int32),
+    ]
+    return selected[:, :, None]
 
 def compute_shaping_potentials(
     state: State, height: int, width: int
@@ -209,6 +221,7 @@ class GeneralsPPOTrainer:
         belief: BeliefState,
         key: jax.random.PRNGKey,
         opponent_params: Optional[Any] = None,
+        learner_player: jnp.ndarray = jnp.asarray(0, dtype=jnp.int32),
     ) -> Tuple[State, Dict[int, Dict[str, jnp.ndarray]], jnp.ndarray, BeliefState, Transition]:
         """
         Takes one step using EfficientZero latent search and recurrent representation.
@@ -222,11 +235,27 @@ class GeneralsPPOTrainer:
                 params, carry_states, obs_stack
             )
         else:
-            next_carry0, (logits0, value0) = self.net.apply(
-                params, carry_states[0], obs_stack[0]
-            )
-            next_carry1, (logits1, value1) = self.net.apply(
-                opponent_params, carry_states[1], obs_stack[1]
+            def apply_seats(learner_is_player0):
+                params0 = jax.tree_util.tree_map(
+                    lambda learner, opponent: jnp.where(
+                        learner_is_player0, learner, opponent
+                    ), params, opponent_params,
+                )
+                params1 = jax.tree_util.tree_map(
+                    lambda learner, opponent: jnp.where(
+                        learner_is_player0, opponent, learner
+                    ), params, opponent_params,
+                )
+                carry0, outputs0 = self.net.apply(
+                    params0, carry_states[0], obs_stack[0]
+                )
+                carry1, outputs1 = self.net.apply(
+                    params1, carry_states[1], obs_stack[1]
+                )
+                return carry0, outputs0, carry1, outputs1
+
+            next_carry0, (logits0, value0), next_carry1, (logits1, value1) = (
+                apply_seats(learner_player == 0)
             )
             next_carry_states = jnp.stack([next_carry0, next_carry1])
             logits = jax.tree_util.tree_map(
@@ -241,9 +270,19 @@ class GeneralsPPOTrainer:
         from generals_env.efficientzero_search import EfficientZeroSearch
         search_engine = EfficientZeroSearch(self.net, discount=self.gamma)
         effective_opponent_params = params if opponent_params is None else opponent_params
+        params0 = jax.tree_util.tree_map(
+            lambda learner, opponent: jnp.where(
+                learner_player == 0, learner, opponent
+            ), params, effective_opponent_params,
+        )
+        params1 = jax.tree_util.tree_map(
+            lambda learner, opponent: jnp.where(
+                learner_player == 0, opponent, learner
+            ), params, effective_opponent_params,
+        )
 
         candidates0, policy0, search_value0 = search_engine.search(
-            params, next_carry_states[0], jax.tree_util.tree_map(lambda x: x[0], logits),
+            params0, next_carry_states[0], jax.tree_util.tree_map(lambda x: x[0], logits),
             values[0], mask_stack[0], search_keys[0],
             self.num_particles, self.depth, self.num_candidates
             , search_mode=self.search_mode, beam_width=self.beam_width,
@@ -251,7 +290,7 @@ class GeneralsPPOTrainer:
             chance_branches=self.chance_branches
         )
         candidates1, policy1, search_value1 = search_engine.search(
-            effective_opponent_params, next_carry_states[1],
+            params1, next_carry_states[1],
             jax.tree_util.tree_map(lambda x: x[1], logits),
             values[1], mask_stack[1], search_keys[1],
             self.num_particles, self.depth, self.num_candidates
@@ -380,6 +419,7 @@ class GeneralsPPOTrainer:
             enemy_troop_targets=enemy_troop_targets,
             enemy_owner_targets=enemy_owner_targets,
             opponent_option_targets=opponent_option_targets,
+            learner_player=learner_player,
         )
         
         return state_next, obs_next, next_carry_states, next_beliefs, transition
@@ -529,23 +569,38 @@ class GeneralsPPOTrainer:
         enemy_troop_targets: Optional[jnp.ndarray] = None,
         enemy_owner_targets: Optional[jnp.ndarray] = None,
         opponent_option_targets: Optional[jnp.ndarray] = None,
+        learner_players: Optional[jnp.ndarray] = None,
     ):
         """EfficientZero loss over recurrent trajectory unrolls."""
         if self.learner_player_only:
-            initial_carry = initial_carry[:, :1]
-            obs = obs[:, :, :1]
-            dones = dones[:, :, :1]
-            action_masks = action_masks[:, :, :1]
-            search_candidates = search_candidates[:, :, :1]
-            search_policy = search_policy[:, :, :1]
-            search_values = search_values[:, :, :1]
-            options = options[:, :, :1]
-            rewards = rewards[:, :, :1]
+            if learner_players is None:
+                learner_players = jnp.zeros(obs.shape[:2], dtype=jnp.int32)
+            initial_carry = initial_carry[
+                jnp.arange(initial_carry.shape[0]), learner_players[:, 0]
+            ][:, None]
+            obs = select_player_axis(obs, learner_players)
+            dones = select_player_axis(dones, learner_players)
+            action_masks = select_player_axis(action_masks, learner_players)
+            search_candidates = select_player_axis(
+                search_candidates, learner_players
+            )
+            search_policy = select_player_axis(search_policy, learner_players)
+            search_values = select_player_axis(search_values, learner_players)
+            options = select_player_axis(options, learner_players)
+            rewards = select_player_axis(rewards, learner_players)
             if enemy_general_targets is not None:
-                enemy_general_targets = enemy_general_targets[:, :, :1]
-                enemy_troop_targets = enemy_troop_targets[:, :, :1]
-                enemy_owner_targets = enemy_owner_targets[:, :, :1]
-                opponent_option_targets = opponent_option_targets[:, :, :1]
+                enemy_general_targets = select_player_axis(
+                    enemy_general_targets, learner_players
+                )
+                enemy_troop_targets = select_player_axis(
+                    enemy_troop_targets, learner_players
+                )
+                enemy_owner_targets = select_player_axis(
+                    enemy_owner_targets, learner_players
+                )
+                opponent_option_targets = select_player_axis(
+                    opponent_option_targets, learner_players
+                )
 
         def representation_step(carry, inputs):
             observation, done = inputs
@@ -738,6 +793,7 @@ class GeneralsPPOTrainer:
         troop_targets = to_sequences(transitions.enemy_troop_targets)
         owner_targets = to_sequences(transitions.enemy_owner_targets)
         opponent_targets = to_sequences(transitions.opponent_option_targets)
+        learner_players = to_sequences(transitions.learner_player)
         carry_sequences = to_sequences(transitions.carry_states)
         initial_carries = carry_sequences[:, 0]
 
@@ -766,12 +822,14 @@ class GeneralsPPOTrainer:
             m_troops = troop_targets[batch_idx]
             m_owners = owner_targets[batch_idx]
             m_opponent = opponent_targets[batch_idx]
+            m_learner_players = learner_players[batch_idx]
             
             grad_fn = jax.value_and_grad(self.sequence_loss_fn, has_aux=True)
             (loss, aux), grads = grad_fn(
                 state_val.params, m_carry, m_obs, m_dones,
                 m_masks, m_candidates, m_policy, m_values,
-                m_options, m_rewards, m_general, m_troops, m_owners, m_opponent
+                m_options, m_rewards, m_general, m_troops, m_owners,
+                m_opponent, m_learner_players
             )
             if self.axis_name is not None:
                 grads = jax.lax.pmean(grads, axis_name=self.axis_name)
@@ -804,7 +862,20 @@ class GeneralsPPOTrainer:
         """
         Complete online EfficientZero training step.
         """
-        rollout_key, update_key = jax.random.split(key)
+        rollout_key, update_key, seat_key = jax.random.split(key, 3)
+        learner_players = jnp.zeros((self.num_envs,), dtype=jnp.int32)
+        if self.learner_player_only:
+            permutation_key, offset_key = jax.random.split(seat_key)
+            offset = jax.random.bernoulli(offset_key).astype(jnp.int32)
+            balanced_seats = (
+                jnp.arange(self.num_envs, dtype=jnp.int32) + offset
+            ) % 2
+            learner_players = jax.random.permutation(
+                permutation_key, balanced_seats
+            )
+            # Policy identities can switch seats between rollouts. Reset both
+            # recurrent streams so neither policy inherits the other's memory.
+            carry_states = jnp.zeros_like(carry_states)
         
         # 1. Sequential rollout scans
         rollout_keys = jax.random.split(
@@ -814,10 +885,11 @@ class GeneralsPPOTrainer:
         def batched_env_step(carry, step_keys):
             states, obses, carry_s, bel = carry
             next_states, next_obses, next_carry, next_bel, step_transitions = jax.vmap(
-                lambda s, o, c, b, k: self.play_env_step(
-                    s, o, c, train_state.params, b, k, opponent_params
+                lambda s, o, c, b, k, learner_player: self.play_env_step(
+                    s, o, c, train_state.params, b, k, opponent_params,
+                    learner_player,
                 )
-            )(states, obses, carry_s, bel, step_keys)
+            )(states, obses, carry_s, bel, step_keys, learner_players)
             return (next_states, next_obses, next_carry, next_bel), step_transitions
 
         (next_states, next_obses, next_carry, next_bel), transitions = jax.lax.scan(
@@ -829,15 +901,28 @@ class GeneralsPPOTrainer:
         # EfficientZero n-step corrected value targets. Search values bootstrap
         # inside the rollout; the final real observation bootstraps its tail.
         final_obs0 = next_obses[0]["observation"]
-        final_carry0, (_, final_value0) = self.net.apply(
+        _, (_, learner_value0) = self.net.apply(
             train_state.params, next_carry[:, 0], final_obs0
         )
         effective_opponent_params = (
             train_state.params if opponent_params is None else opponent_params
         )
         final_obs1 = next_obses[1]["observation"]
-        _, (_, final_value1) = self.net.apply(
+        _, (_, learner_value1) = self.net.apply(
+            train_state.params, next_carry[:, 1], final_obs1
+        )
+        _, (_, opponent_value0) = self.net.apply(
+            effective_opponent_params, next_carry[:, 0], final_obs0
+        )
+        _, (_, opponent_value1) = self.net.apply(
             effective_opponent_params, next_carry[:, 1], final_obs1
+        )
+        learner_is_player0 = learner_players == 0
+        final_value0 = jnp.where(
+            learner_is_player0[:, None], learner_value0, opponent_value0
+        )
+        final_value1 = jnp.where(
+            learner_is_player0[:, None], opponent_value1, learner_value1
         )
         final_values = jnp.stack([
             final_value0.squeeze(-1), final_value1.squeeze(-1)
@@ -873,7 +958,13 @@ class GeneralsPPOTrainer:
             return new_state, loss
             
         updated_state, losses = jax.lax.scan(epoch_step, train_state, epoch_keys)
-        mean_reward = transitions.rewards.mean()
+        if self.learner_player_only:
+            learner_rewards = transitions.rewards[
+                :, jnp.arange(self.num_envs), learner_players
+            ]
+            mean_reward = learner_rewards.mean()
+        else:
+            mean_reward = transitions.rewards.mean()
         if self.axis_name is not None:
             mean_reward = jax.lax.pmean(mean_reward, axis_name=self.axis_name)
         

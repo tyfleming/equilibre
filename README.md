@@ -187,6 +187,9 @@ start with `float32` on T4. L4/A100 users should benchmark `bfloat16`.
   --retire_min_games 8 \
   --max_exploiter_steps 500 \
   --historical_eval_count 4 \
+  --training_history_count 16 \
+  --main_self_play_prob 0.2 \
+  --main_exploiter_prob 0.2 \
   --checkpoint_dir checkpoints/league_state \
   --checkpoint_keep 3 \
   --league_agent_mode vectorized
@@ -318,6 +321,9 @@ cost-effective until league-level `pmap`/sharding is implemented.
   --retire_min_games 8 \
   --max_exploiter_steps 500 \
   --historical_eval_count 4 \
+  --training_history_count 16 \
+  --main_self_play_prob 0.2 \
+  --main_exploiter_prob 0.2 \
   --checkpoint_dir checkpoints/league_state \
   --checkpoint_keep 3 \
   --league_agent_mode host_sequential
@@ -473,6 +479,9 @@ parameter shapes are reported and skipped.
 | `--trunk` | Compatibility flag; the recurrent trainer currently uses its fixed ConvGRU trunk. |
 | `--ent_coef` | Compatibility flag; currently not added separately to the EfficientZero loss. |
 | `--league_agent_mode` | `host_sequential` minimizes compiler RAM; `sequential` minimizes HBM inside one executable; `vectorized` favors high-memory GPU throughput. |
+| `--main_self_play_prob` | Main Agent probability of direct current-policy self-play. |
+| `--main_exploiter_prob` | Main Agent probability of training against active exploiters. |
+| `--training_history_count` | Caps historical PFSP candidates per training draw. |
 | `--checkpoint_dir` | Root directory for atomic full-state checkpoint bundles. |
 | `--checkpoint_keep` | Number of versioned full checkpoints retained. |
 | `--resume` / `--no-resume` | Restore the latest compatible bundle or start fresh. |
