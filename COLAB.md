@@ -83,20 +83,30 @@ print(f"JAX Default Device: {jax.devices()[0]}")
 
 ## 4. Starting League Training (Colab Notebook Cell 3)
 
-We start the training script in the background and redirect all stdout and stderr output to a log file (`league_training.log`). This prevents the process from freezing due to filled system output buffers:
+We start the training script in the background and redirect all stdout and stderr output to a log file (`league_training.log`). We use `sys.executable` to ensure the process runs on the exact same Python interpreter kernel:
 
 ```python
 # Run training in background and redirect output to a log file
 import subprocess
+import sys
 
-log_file = open("league_training.log", "w")
-training_proc = subprocess.Popen(
-    ["python", "train_league.py", "--steps", "5000", "--height", "15", "--width", "15", "--num_envs", "128"],
-    stdout=log_file,
-    stderr=log_file,
-    text=True
-)
-print("League training started in background. Logs are written to league_training.log.")
+# Ensure log file is opened and flushed correctly
+with open("league_training.log", "w") as log_file:
+    log_file.write("--- Initializing training background process ---\n")
+
+# Open in append mode for the subprocess
+log_file = open("league_training.log", "a")
+
+try:
+    training_proc = subprocess.Popen(
+        [sys.executable, "train_league.py", "--steps", "5000", "--height", "15", "--width", "15", "--num_envs", "128"],
+        stdout=log_file,
+        stderr=log_file,
+        text=True
+    )
+    print("League training started in background. Logs are written to league_training.log.")
+except Exception as e:
+    print(f"✗ Failed to start background training: {str(e)}")
 ```
 
 ---
