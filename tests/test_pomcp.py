@@ -3,13 +3,13 @@ import jax.numpy as jnp
 from generals_env.env import State, JaxGeneralsEnv
 from generals_env.belief_tracker import BeliefTracker
 from generals_env.hierarchical_actions import HierarchicalOptionSpace
-from generals_env.rl_network import GeneralsPolicyValueNet
+from generals_env.rl_network import GeneralsRecurrentPolicyValueNet
 from generals_env.mcts_pomcp import POMCPSearch
 
 def test_pomcp_search_thorough():
     height, width = 6, 6
     env = JaxGeneralsEnv(height=height, width=width, num_mountains=4, num_cities=1)
-    net = GeneralsPolicyValueNet(height=height, width=width)
+    net = GeneralsRecurrentPolicyValueNet(height=height, width=width)
     option_space = HierarchicalOptionSpace(height=height, width=width)
     search_engine = POMCPSearch(env, net, option_space)
     
@@ -42,23 +42,30 @@ def test_pomcp_search_thorough():
     
     init_key = jax.random.PRNGKey(42)
     dummy_obs = jnp.zeros((5, height, width))
-    params = net.init(init_key, dummy_obs)
+    dummy_carry = jnp.zeros((height, width, net.features))
+    params = net.init(init_key, dummy_carry, dummy_obs)
     
     tracker = BeliefTracker(height, width)
     belief = tracker.init_belief()
     
-    jitted_search = jax.jit(search_engine.search, static_argnums=(5, 6, 7))
+    jitted_search = jax.jit(search_engine.search, static_argnums=(6, 7, 8))
     key = jax.random.PRNGKey(101)
 
     # 2. Test different depth scaling
     for d in [2, 4]:
-        best_option = jitted_search(key, state, obs_dict, params, belief, 0, 2, d)
+        best_option = jitted_search(
+            key, state, obs_dict[0]["observation"], obs_dict[0]["action_mask"], 
+            params, belief, 0, 2, d
+        )
         assert best_option.shape == ()
         assert int(best_option) in [0, 1, 2, 3]
 
     # 3. Test different particle count scaling
     for k in [1, 2]:
-        best_option = jitted_search(key, state, obs_dict, params, belief, 0, k, 3)
+        best_option = jitted_search(
+            key, state, obs_dict[0]["observation"], obs_dict[0]["action_mask"], 
+            params, belief, 0, k, 3
+        )
         assert best_option.shape == ()
         assert int(best_option) in [0, 1, 2, 3]
 

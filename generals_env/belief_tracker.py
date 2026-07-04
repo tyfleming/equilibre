@@ -38,7 +38,7 @@ class BeliefTracker:
         Updates the belief state using JAX-native conditional masking.
         """
         enemy_idx = 1 - player_idx
-        enemy_gen_type = 4 if player_idx == 0 else 3
+        enemy_gen_type = jnp.where(player_idx == 0, 4, 3)
         
         # 1. Update Enemy General Probability
         # If we see the enemy general, its probability is 1.0 there, 0 everywhere else.
@@ -102,7 +102,7 @@ class BeliefTracker:
         """
         k0, k1, k2 = jax.random.split(key, 3)
         enemy_idx = 1 - player_idx
-        enemy_gen_type = 4 if player_idx == 0 else 3
+        enemy_gen_type = jnp.where(player_idx == 0, 4, 3)
         
         # Initialize sampled grids from visible observations
         sampled_types = jnp.copy(grid_types)

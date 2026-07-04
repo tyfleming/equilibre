@@ -96,10 +96,31 @@ def main():
     print("Initializing environment states...")
     vmap_reset = jax.vmap(trainer.env.reset)
     reset_keys = jax.random.split(env_key, args.num_envs)
+    
+    from generals_env.belief_tracker import BeliefTracker, BeliefState
+    tracker = BeliefTracker(args.height, args.width)
+    init_b = tracker.init_belief()
+    
+    # Initialize carry states and belief stack
+    carry_states = jnp.zeros((args.num_envs, 2, args.height, args.width, args.features))
+    beliefs = BeliefState(
+        enemy_general_prob=jnp.broadcast_to(init_b.enemy_general_prob, (args.num_envs, 2, args.height, args.width)),
+        neutral_city_prob=jnp.broadcast_to(init_b.neutral_city_prob, (args.num_envs, 2, args.height, args.width)),
+        enemy_troop_estimate=jnp.broadcast_to(init_b.enemy_troop_estimate, (args.num_envs, 2, args.height, args.width))
+    )
+    
     if num_devices > 1:
         train_state = jax.device_put_replicated(train_state, devices)
         reset_keys = reset_keys.reshape(num_devices, envs_per_device, 2)
         env_states, env_obses = jax.pmap(vmap_reset, devices=devices)(reset_keys)
+        
+        # Reshape for devices
+        carry_states = carry_states.reshape(num_devices, envs_per_device, 2, args.height, args.width, args.features)
+        beliefs = BeliefState(
+            enemy_general_prob=beliefs.enemy_general_prob.reshape(num_devices, envs_per_device, 2, args.height, args.width),
+            neutral_city_prob=beliefs.neutral_city_prob.reshape(num_devices, envs_per_device, 2, args.height, args.width),
+            enemy_troop_estimate=beliefs.enemy_troop_estimate.reshape(num_devices, envs_per_device, 2, args.height, args.width)
+        )
     else:
         env_states, env_obses = vmap_reset(reset_keys)
     
@@ -113,17 +134,17 @@ def main():
             trainer.train_step,
             axis_name="devices",
             devices=devices,
-            donate_argnums=(0, 1, 2),
+            donate_argnums=(0, 1, 2, 3, 4),
         )
     else:
-        jitted_train_step = jax.jit(trainer.train_step, donate_argnums=(0, 1, 2))
+        jitted_train_step = jax.jit(trainer.train_step, donate_argnums=(0, 1, 2, 3, 4))
     
     # Execute a single training step to force XLA compilation
     step_key, loop_key = jax.random.split(loop_key)
     if num_devices > 1:
         step_key = jax.random.split(step_key, num_devices)
-    train_state, env_states, env_obses, loss, mean_reward = jitted_train_step(
-        train_state, env_states, env_obses, step_key
+    train_state, env_states, env_obses, carry_states, beliefs, loss, mean_reward = jitted_train_step(
+        train_state, env_states, env_obses, carry_states, beliefs, step_key
     )
     # Block until compilation and execution completes to measure time accurately
     jax.block_until_ready((train_state, env_states, env_obses, loss, mean_reward))
@@ -141,8 +162,8 @@ def main():
         step_key, loop_key = jax.random.split(loop_key)
         if num_devices > 1:
             step_key = jax.random.split(step_key, num_devices)
-        train_state, env_states, env_obses, loss, mean_reward = jitted_train_step(
-            train_state, env_states, env_obses, step_key
+        train_state, env_states, env_obses, carry_states, beliefs, loss, mean_reward = jitted_train_step(
+            train_state, env_states, env_obses, carry_states, beliefs, step_key
         )
 
         # Log status

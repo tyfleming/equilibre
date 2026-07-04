@@ -80,7 +80,7 @@ class HierarchicalOptionSpace:
         target_scout = neutral_mask & (grid_types == 0)
         
         # Option 2: Fortify (nearest owned General cell)
-        own_gen_type = 3 if player_idx == 0 else 4
+        own_gen_type = jnp.where(player_idx == 0, 3, 4)
         target_fortify = own_mask & (grid_types == own_gen_type)
         
         # Option 3: Siege (nearest enemy owned cell or neutral city)

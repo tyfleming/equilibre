@@ -9,6 +9,7 @@ from typing import Tuple
 from generals_env.rl_trainer import GeneralsPPOTrainer, TrainState, decode_flat_action
 from generals_env.league import LeagueManager
 from generals_env.env import State
+from generals_env.belief_tracker import BeliefState, BeliefTracker
 
 def save_params(params, path):
     bytes_data = flax.serialization.to_bytes(params)
@@ -29,16 +30,19 @@ def _jitted_match(env, net, p0_params, p1_params, key):
     reset_key, loop_key = jax.random.split(key)
     state, obs = env.reset(reset_key)
     
+    carry0 = jnp.zeros((env.height, env.width, net.features))
+    carry1 = jnp.zeros((env.height, env.width, net.features))
+    
     def step_fn(carry, _):
-        state, obs, key = carry
+        state, obs, c0, c1, key = carry
         
         obs0 = obs[0]["observation"]
         obs1 = obs[1]["observation"]
         mask0 = obs[0]["action_mask"]
         mask1 = obs[1]["action_mask"]
         
-        logits0, _ = net.apply(p0_params, obs0)
-        logits1, _ = net.apply(p1_params, obs1)
+        next_carry0, (logits0, _) = net.apply(p0_params, c0, obs0)
+        next_carry1, (logits1, _) = net.apply(p1_params, c1, obs1)
         
         masked0 = jnp.where(mask0.reshape(-1), logits0, -1e9)
         masked1 = jnp.where(mask1.reshape(-1), logits1, -1e9)
@@ -66,12 +70,14 @@ def _jitted_match(env, net, p0_params, p1_params, key):
             obs,
             obs_next
         )
+        next_carry0 = jnp.where(is_done, c0, next_carry0)
+        next_carry1 = jnp.where(is_done, c1, next_carry1)
         
-        return (state_next, obs_next, next_key), None
+        return (state_next, obs_next, next_carry0, next_carry1, next_key), None
 
-    (final_state, _, _), _ = jax.lax.scan(
+    (final_state, _, _, _, _), _ = jax.lax.scan(
         step_fn,
-        (state, obs, loop_key),
+        (state, obs, carry0, carry1, loop_key),
         None,
         length=500
     )
@@ -198,11 +204,25 @@ def main():
     population_env_obses = stack_tree(
         main_env_obses, exp_env_obses, lea_env_obses
     )
-    # Vectorize the complete PPO update across all three league agents. This
-    # gives convolutions an additional population batch axis and uses one host
-    # dispatch instead of three sequential accelerator calls.
+    # Initialize stacked carry states and beliefs for all 3 agents
+    tracker = BeliefTracker(args.height, args.width)
+    init_b = tracker.init_belief()
+    population_carry_states = jnp.zeros((3, args.num_envs, 2, args.height, args.width, args.features))
+    
+    single_beliefs = BeliefState(
+        enemy_general_prob=jnp.broadcast_to(init_b.enemy_general_prob, (args.num_envs, 2, args.height, args.width)),
+        neutral_city_prob=jnp.broadcast_to(init_b.neutral_city_prob, (args.num_envs, 2, args.height, args.width)),
+        enemy_troop_estimate=jnp.broadcast_to(init_b.enemy_troop_estimate, (args.num_envs, 2, args.height, args.width))
+    )
+    population_beliefs = BeliefState(
+        enemy_general_prob=jnp.stack([single_beliefs.enemy_general_prob] * 3, axis=0),
+        neutral_city_prob=jnp.stack([single_beliefs.neutral_city_prob] * 3, axis=0),
+        enemy_troop_estimate=jnp.stack([single_beliefs.enemy_troop_estimate] * 3, axis=0)
+    )
+
+    # Vectorize the complete MuZero update across all three league agents.
     population_train_step = jax.jit(
-        jax.vmap(trainer.train_step), donate_argnums=(0, 1, 2)
+        jax.vmap(trainer.train_step), donate_argnums=(0, 1, 2, 3, 4)
     )
     
     # Define past checkpoints pool
@@ -212,10 +232,12 @@ def main():
     step_key, loop_key = jax.random.split(loop_key)
     population_keys = jax.random.split(step_key, 3)
     # Run once to compile
-    population_state, population_env_states, population_env_obses, _, _ = population_train_step(
+    population_state, population_env_states, population_env_obses, population_carry_states, population_beliefs, _, _ = population_train_step(
         population_state,
         population_env_states,
         population_env_obses,
+        population_carry_states,
+        population_beliefs,
         population_keys,
     )
     jax.block_until_ready(population_state)
@@ -226,10 +248,12 @@ def main():
     for step in range(1, args.steps + 1):
         step_key, loop_key = jax.random.split(loop_key)
         population_keys = jax.random.split(step_key, 3)
-        population_state, population_env_states, population_env_obses, losses, rewards = population_train_step(
+        population_state, population_env_states, population_env_obses, population_carry_states, population_beliefs, losses, rewards = population_train_step(
             population_state,
             population_env_states,
             population_env_obses,
+            population_carry_states,
+            population_beliefs,
             population_keys,
         )
         loss_m, loss_e, loss_l = losses

@@ -5,16 +5,20 @@ import optax
 import numpy as np
 from typing import NamedTuple, Tuple, Dict, Any, Optional
 from generals_env.env import JaxGeneralsEnv, State
-from generals_env.rl_network import GeneralsPolicyValueNet
+from generals_env.rl_network import GeneralsRecurrentPolicyValueNet
+from generals_env.belief_tracker import BeliefState, BeliefTracker
+from generals_env.hierarchical_actions import HierarchicalOptionSpace
 
 class Transition(NamedTuple):
-    obs: jnp.ndarray       # (2, 5, H, W)
-    actions: jnp.ndarray   # (2,) flat actions
-    log_probs: jnp.ndarray # (2,)
-    values: jnp.ndarray    # (2,)
-    rewards: jnp.ndarray   # (2,)
-    dones: jnp.ndarray     # (2,)
-    action_masks: jnp.ndarray # (2, H*W*4), split validity is duplicated
+    obs: jnp.ndarray          # (2, 5, H, W)
+    actions: jnp.ndarray      # (2,) flat actions
+    values: jnp.ndarray       # (2,)
+    rewards: jnp.ndarray      # (2,)
+    dones: jnp.ndarray        # (2,)
+    action_masks: jnp.ndarray  # (2, H*W*4), split validity is duplicated
+    search_actions: jnp.ndarray # (2,) target action chosen by POMCP search
+    search_values: jnp.ndarray  # (2,) target value chosen by POMCP search
+    carry_states: jnp.ndarray   # (2, H, W, features)
 
 class TrainState(NamedTuple):
     params: Any
@@ -106,6 +110,8 @@ class GeneralsPPOTrainer:
         self.reward_shaping_coef = reward_shaping_coef
         self.offensive_shaping_coef = offensive_shaping_coef
         self.axis_name = axis_name
+        self.features = features
+        self.option_space = HierarchicalOptionSpace(height, width)
         
         # Safety checks
         flat_size = num_envs * steps_per_rollout
@@ -118,12 +124,10 @@ class GeneralsPPOTrainer:
             num_cities=num_cities
         )
         compute_dtype = jnp.bfloat16 if precision == "bfloat16" else jnp.float32
-        self.net = GeneralsPolicyValueNet(
+        self.net = GeneralsRecurrentPolicyValueNet(
             height=height,
             width=width,
             features=features,
-            attention=attention,
-            trunk=trunk,
             compute_dtype=compute_dtype,
         )
         self.tx = optax.chain(
@@ -133,74 +137,82 @@ class GeneralsPPOTrainer:
 
     def init_train_state(self, key: jax.random.PRNGKey) -> TrainState:
         dummy_obs = jnp.zeros((5, self.height, self.width))
-        params = self.net.init(key, dummy_obs)
+        dummy_carry = jnp.zeros((self.height, self.width, self.features))
+        params = self.net.init(key, dummy_carry, dummy_obs)
         opt_state = self.tx.init(params)
         return TrainState(params=params, opt_state=opt_state, step=0)
 
     def select_action(
         self,
         params: Any,
+        carry_states: jnp.ndarray,
         obs: jnp.ndarray,
         action_mask: jnp.ndarray,
         key: jax.random.PRNGKey
     ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
         """
-        Runs network forward pass, masks logits, and samples action.
+        Fallback action selection wrapper for recurrent networks.
         """
-        # Multi-agent batched forward: obs shape is (2, 5, H, W), action_mask is (2, H, W, 4, 2)
-        logits, values = self.net.apply(params, obs)
-        
-        # Flatten mask: (2, H*W*8)
+        next_carry, (logits, values) = self.net.apply(params, carry_states, obs)
         flat_mask = action_mask.reshape(2, -1)
-        
-        # Mask logits
         masked_logits = jnp.where(flat_mask, logits, -1e9)
-        
-        # Sample action for each player
         sample_keys = jax.random.split(key, masked_logits.shape[0])
         actions = jax.vmap(jax.random.categorical)(sample_keys, masked_logits)
-        
-        # Compute log probabilities
-        log_probs = jax.nn.log_softmax(masked_logits, axis=-1)
-        action_log_probs = jnp.take_along_axis(
-            log_probs, actions[:, None], axis=-1
-        ).squeeze(-1)
-        
-        return actions, action_log_probs, values.squeeze(-1)
+        return next_carry, actions, values.squeeze(-1)
 
     def play_env_step(
         self,
         state: State,
         obs_dict: Dict[int, Dict[str, jnp.ndarray]],
+        carry_states: jnp.ndarray,
         params: Any,
+        belief: BeliefState,
         key: jax.random.PRNGKey
-    ) -> Tuple[State, Dict[int, Dict[str, jnp.ndarray]], Transition]:
+    ) -> Tuple[State, Dict[int, Dict[str, jnp.ndarray]], jnp.ndarray, BeliefState, Transition]:
         """
-        Takes one step in the environment by evaluating the policy network.
+        Takes one step in the environment using POMCP search lookahead and recurrent network.
         """
-        # Collate observations and masks for both players
-        # obs_dict[0]["observation"] shape: (5, H, W)
         obs_stack = jnp.stack([obs_dict[0]["observation"], obs_dict[1]["observation"]], axis=0) # (2, 5, H, W)
         mask_stack = jnp.stack([obs_dict[0]["action_mask"], obs_dict[1]["action_mask"]], axis=0) # (2, H, W, 4, 2)
         
-        act_key, step_key = jax.random.split(key)
-        flat_actions, log_probs, values = self.select_action(params, obs_stack, mask_stack, act_key)
+        # 1. Update carry state and get actor-critic outputs
+        next_carry_states, (logits, values) = self.net.apply(params, carry_states, obs_stack)
         
-        # Decode actions to env format: (2, 4)
-        env_actions = decode_flat_action(flat_actions, self.height, self.width)
+        # 2. Run POMCP search in parallel for both players
+        search_key, opt_key = jax.random.split(key)
+        opt_keys = jax.random.split(opt_key, 2)
+        from generals_env.mcts_pomcp import POMCPSearch
+        search_engine = POMCPSearch(self.env, self.net, self.option_space)
         
-        # Step env
-        # Pass a split random key for potential environment stochasticity
+        def run_search(p_idx):
+            p_belief = BeliefState(
+                enemy_general_prob=belief.enemy_general_prob[p_idx],
+                neutral_city_prob=belief.neutral_city_prob[p_idx],
+                enemy_troop_estimate=belief.enemy_troop_estimate[p_idx]
+            )
+            return search_engine.search(opt_keys[p_idx], state, obs_stack[p_idx], mask_stack[p_idx], params, p_belief, p_idx, K=2, depth=4)
+            
+        best_options = jax.vmap(run_search)(jnp.arange(2))
+        
+        # 3. Translate options to low-level target actions
+        r0, c0, d0 = self.option_space.select_action_for_option(best_options[0], state, 0)
+        u0 = (r0 * self.width + c0) * 8 + d0 * 2
+        
+        r1, c1, d1 = self.option_space.select_action_for_option(best_options[1], state, 1)
+        u1 = (r1 * self.width + c1) * 8 + d1 * 2
+        
+        search_actions = jnp.stack([u0, u1])
+        search_values = values.squeeze(-1) # network value serves as baseline target
+        
+        env_actions = decode_flat_action(search_actions, self.height, self.width)
+        
+        # 4. Step environment
         state_next, obs_next, rewards, dones, info = self.env.step(state, env_actions)
         
-        # Shape rewards with Defensive and Offensive Potentials
+        # Shape rewards
         if self.reward_shaping_coef or self.offensive_shaping_coef:
-            potentials_before = compute_shaping_potentials(
-                state, self.height, self.width
-            )
-            potentials_after = compute_shaping_potentials(
-                state_next, self.height, self.width
-            )
+            potentials_before = compute_shaping_potentials(state, self.height, self.width)
+            potentials_after = compute_shaping_potentials(state_next, self.height, self.width)
             shaped_rewards = (
                 rewards
                 + self.reward_shaping_coef * (potentials_after[0] - potentials_before[0])
@@ -208,70 +220,100 @@ class GeneralsPPOTrainer:
             )
         else:
             shaped_rewards = rewards
+
+        # 5. Update belief state tracker for both players
+        tracker = BeliefTracker(self.height, self.width)
         
-        # If env is done, we reset it automatically using key in state
-        # In JAX RL, auto-reset is standard to keep the shapes static
-        # Do not build a random board on every turn. lax.cond executes reset
-        # only for terminal environments while retaining static JAX shapes.
+        vis_stack = jnp.stack([obs_dict[0]["action_mask"][:, :, 0, 0], obs_dict[1]["action_mask"][:, :, 0, 0]])
+        obs_types_stack = jnp.stack([obs_dict[0]["observation"][3].astype(jnp.int8), obs_dict[1]["observation"][3].astype(jnp.int8)])
+        obs_owners_stack = jnp.stack([obs_dict[0]["observation"][4].astype(jnp.int8) - 1, obs_dict[1]["observation"][4].astype(jnp.int8) - 1])
+        obs_troops_stack = jnp.stack([
+            obs_dict[0]["observation"][0] + obs_dict[0]["observation"][1],
+            obs_dict[1]["observation"][0] + obs_dict[1]["observation"][1]
+        ])
+
+        def update_belief_p(p_idx):
+            p_belief = BeliefState(
+                enemy_general_prob=belief.enemy_general_prob[p_idx],
+                neutral_city_prob=belief.neutral_city_prob[p_idx],
+                enemy_troop_estimate=belief.enemy_troop_estimate[p_idx]
+            )
+            vis = vis_stack[p_idx]
+            obs_types = obs_types_stack[p_idx]
+            obs_owners = obs_owners_stack[p_idx]
+            obs_troops = obs_troops_stack[p_idx]
+            return tracker.update(p_belief, vis, obs_types, obs_owners, obs_troops, p_idx)
+            
+        next_beliefs = jax.vmap(update_belief_p)(jnp.arange(2))
+        
+        # Reset environment on terminal state
         state_next, obs_next = jax.lax.cond(
             dones.any(),
             lambda reset_key: self.env.reset(reset_key),
             lambda _: (state_next, obs_next),
-            step_key,
+            search_key,
         )
         
         transition = Transition(
             obs=obs_stack,
-            actions=flat_actions,
-            log_probs=log_probs,
-            values=values,
+            actions=search_actions,
+            values=values.squeeze(-1),
             rewards=shaped_rewards,
             dones=dones,
-            # Both split choices have identical validity. Store one bit per
-            # source/direction and broadcast it during PPO updates.
-            action_masks=mask_stack[..., 0].reshape(2, -1)
+            action_masks=mask_stack[..., 0].reshape(2, -1),
+            search_actions=search_actions,
+            search_values=search_values,
+            carry_states=carry_states
         )
         
-        return state_next, obs_next, transition
+        return state_next, obs_next, next_carry_states, next_beliefs, transition
 
     def collect_rollout(
         self,
         env_state: State,
         env_obs: Dict[int, Dict[str, jnp.ndarray]],
+        carry_states: jnp.ndarray,
+        belief: BeliefState,
         params: Any,
         key: jax.random.PRNGKey
-    ) -> Tuple[State, Dict[int, Dict[str, jnp.ndarray]], Transition]:
+    ) -> Tuple[State, Dict[int, Dict[str, jnp.ndarray]], jnp.ndarray, BeliefState, Transition]:
         """
         Runs steps_per_rollout steps in vectorized environments to gather data.
         """
         def step_fn(carry, step_key):
-            state, obs = carry
-            state_next, obs_next, transition = self.play_env_step(state, obs, params, step_key)
-            return (state_next, obs_next), transition
+            state, obs, carry_s, bel = carry
+            state_next, obs_next, next_carry, next_bel, transition = self.play_env_step(
+                state, obs, carry_s, params, bel, step_key
+            )
+            return (state_next, obs_next, next_carry, next_bel), transition
             
         keys = jax.random.split(key, self.steps_per_rollout)
-        (next_state, next_obs), transitions = jax.lax.scan(step_fn, (env_state, env_obs), keys)
-        return next_state, next_obs, transitions
+        (next_state, next_obs, next_carry, next_bel), transitions = jax.lax.scan(
+            step_fn, (env_state, env_obs, carry_states, belief), keys
+        )
+        return next_state, next_obs, next_carry, next_bel, transitions
 
     def loss_fn(
         self,
         params: Any,
-        obs: jnp.ndarray,
-        actions: jnp.ndarray,
-        old_log_probs: jnp.ndarray,
-        advantages: jnp.ndarray,
-        targets: jnp.ndarray,
-        action_masks: jnp.ndarray
-    ) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]]:
+        carry_states: jnp.ndarray, # (B, P, H, W, features)
+        obs: jnp.ndarray,          # (B, P, 5, H, W)
+        search_actions: jnp.ndarray, # (B, P)
+        search_values: jnp.ndarray,  # (B, P)
+        action_masks: jnp.ndarray  # (B, P, H, W, 4, 2)
+    ) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray]]:
         """
-        Standard PPO Actor-Critic Loss.
+        MuZero Policy/Value Target Loss.
         """
-        # Forward pass: vmap over both batch and players
-        # obs shape: (B, 2, 5, H, W) -> we reshape to (B*2, 5, H, W)
         B, P, C, H, W = obs.shape
         flat_obs = obs.reshape(B * P, C, H, W)
         
-        logits, values = self.net.apply(params, flat_obs)
+        # carry_states has shape (B, P, H, W, features)
+        features = carry_states.shape[-1]
+        flat_carry = carry_states.reshape(B * P, H, W, features)
+        
+        # Forward pass on recurrent network
+        _, (logits, values) = self.net.apply(params, flat_carry, flat_obs)
         logits = logits.reshape(B, P, -1)
         values = values.reshape(B, P)
         
@@ -284,28 +326,15 @@ class GeneralsPPOTrainer:
         masked_logits = jnp.where(flat_masks, logits, -1e9)
         log_probs = jax.nn.log_softmax(masked_logits, axis=-1)
         
-        # Gather selected action log probabilities
-        # actions shape: (B, P)
-        selected_log_probs = jnp.take_along_axis(log_probs, actions[:, :, None], axis=-1).squeeze(-1)
+        # 1. Policy Loss: Cross Entropy with respect to search actions
+        policy_loss = -jnp.take_along_axis(log_probs, search_actions[:, :, None], axis=-1).squeeze(-1)
+        pi_loss = policy_loss.mean()
         
-        # Ratio
-        ratio = jnp.exp(selected_log_probs - old_log_probs)
+        # 2. Value Loss: MSE with respect to search values
+        vf_loss = 0.5 * jnp.square(values - search_values).mean()
         
-        # Policy loss
-        surr1 = ratio * advantages
-        surr2 = jnp.clip(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * advantages
-        pi_loss = -jnp.minimum(surr1, surr2).mean()
-        
-        # Value loss
-        vf_loss = 0.5 * jnp.square(values - targets).mean()
-        
-        # Entropy loss
-        probs = jnp.exp(log_probs)
-        entropy = -jnp.sum(probs * jnp.where(flat_masks, log_probs, 0.0), axis=-1).mean()
-        
-        total_loss = pi_loss + self.vf_coef * vf_loss - self.ent_coef * entropy
-        
-        return total_loss, (pi_loss, vf_loss, entropy)
+        total_loss = pi_loss + self.vf_coef * vf_loss
+        return total_loss, (pi_loss, vf_loss)
 
     def compute_advantages(
         self,
@@ -348,8 +377,6 @@ class GeneralsPPOTrainer:
         self,
         train_state: TrainState,
         transitions: Transition,
-        advantages: jnp.ndarray,
-        targets: jnp.ndarray,
         key: jax.random.PRNGKey
     ) -> Tuple[TrainState, jnp.ndarray]:
         """
@@ -360,14 +387,11 @@ class GeneralsPPOTrainer:
         
         # Flatten time and environment batch dimensions
         obs = transitions.obs.reshape(flat_size, P, C, H, W)
-        actions = transitions.actions.reshape(flat_size, P)
-        log_probs = transitions.log_probs.reshape(flat_size, P)
-        advantages = advantages.reshape(flat_size, P)
-        targets = targets.reshape(flat_size, P)
+        features = transitions.carry_states.shape[-1]
+        carry_states = transitions.carry_states.reshape(flat_size, P, H, W, features)
+        search_actions = transitions.search_actions.reshape(flat_size, P)
+        search_values = transitions.search_values.reshape(flat_size, P)
         action_masks = transitions.action_masks.reshape(flat_size, P, -1)
-        
-        # Standardize advantages across batch
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
         
         # Shuffle and reshape indices into static mini-batches
         perm = jax.random.permutation(key, flat_size)
@@ -379,15 +403,14 @@ class GeneralsPPOTrainer:
             batch_idx = perm[i]
             
             m_obs = obs[batch_idx]
-            m_actions = actions[batch_idx]
-            m_log_probs = log_probs[batch_idx]
-            m_advantages = advantages[batch_idx]
-            m_targets = targets[batch_idx]
+            m_carry = carry_states[batch_idx]
+            m_actions = search_actions[batch_idx]
+            m_values = search_values[batch_idx]
             m_masks = action_masks[batch_idx]
             
             grad_fn = jax.value_and_grad(self.loss_fn, has_aux=True)
             (loss, aux), grads = grad_fn(
-                state_val.params, m_obs, m_actions, m_log_probs, m_advantages, m_targets, m_masks
+                state_val.params, m_carry, m_obs, m_actions, m_values, m_masks
             )
             if self.axis_name is not None:
                 grads = jax.lax.pmean(grads, axis_name=self.axis_name)
@@ -412,58 +435,43 @@ class GeneralsPPOTrainer:
         train_state: TrainState,
         env_state: State,
         env_obs: Dict[int, Dict[str, jnp.ndarray]],
+        carry_states: jnp.ndarray,
+        belief: BeliefState,
         key: jax.random.PRNGKey
-    ) -> Tuple[TrainState, State, Dict[int, Dict[str, jnp.ndarray]], jnp.ndarray, jnp.ndarray]:
+    ) -> Tuple[TrainState, State, Dict[int, Dict[str, jnp.ndarray]], jnp.ndarray, BeliefState, jnp.ndarray, jnp.ndarray]:
         """
-        Complete PPO training step:
-        1. Parallel rollouts (vmap rollout collection)
-        2. Compute advantages (vmap GAE calculation)
-        3. Optimize parameters (scan update epochs)
+        Complete MuZero training step:
+        1. Parallel search-guided rollouts (POMCP search action targets + ConvGRU updates)
+        2. Optimize parameters (scan update epochs with cross-entropy policy target targets)
         """
         rollout_key, update_key = jax.random.split(key)
         
         # 1. Scan time sequentially while vectorizing the independent
-        # environment axis inside each turn. This directly produces
-        # chronological (T, B_env, ...) transitions without a transpose.
+        # environment axis inside each turn.
         rollout_keys = jax.random.split(
             rollout_key, self.steps_per_rollout * self.num_envs
         ).reshape(self.steps_per_rollout, self.num_envs, 2)
 
         def batched_env_step(carry, step_keys):
-            states, obses = carry
-            next_states, next_obses, step_transitions = jax.vmap(
-                lambda s, o, k: self.play_env_step(
-                    s, o, train_state.params, k
+            states, obses, carry_s, bel = carry
+            next_states, next_obses, next_carry, next_bel, step_transitions = jax.vmap(
+                lambda s, o, c, b, k: self.play_env_step(
+                    s, o, c, train_state.params, b, k
                 )
-            )(states, obses, step_keys)
-            return (next_states, next_obses), step_transitions
+            )(states, obses, carry_s, bel, step_keys)
+            return (next_states, next_obses, next_carry, next_bel), step_transitions
 
-        (next_states, next_obses), transitions = jax.lax.scan(
+        (next_states, next_obses, next_carry, next_bel), transitions = jax.lax.scan(
             batched_env_step,
-            (env_state, env_obs),
+            (env_state, env_obs, carry_states, belief),
             rollout_keys,
         )
         
-        # 2. Estimate next values for GAE bootstrap
-        obs_stack_next = jnp.stack([next_obses[0]["observation"], next_obses[1]["observation"]], axis=1) # (B_env, P, C, H, W)
-        flat_obs_next = obs_stack_next.reshape(self.num_envs * 2, 5, self.height, self.width)
-        
-        _, next_values = self.net.apply(train_state.params, flat_obs_next)
-        next_values = next_values.reshape(self.num_envs, 2)
-        
-        # GAE's elementwise body naturally handles all environments/players.
-        advantages, targets = self.compute_advantages(
-            transitions.rewards,
-            transitions.values,
-            transitions.dones,
-            next_values
-        )
-        
-        # 3. Parameter optimization epochs
+        # 2. Parameter optimization epochs
         epoch_keys = jax.random.split(update_key, self.ppo_epochs)
         
         def epoch_step(carry_state, epoch_key):
-            new_state, loss = self.update_epoch(carry_state, transitions, advantages, targets, epoch_key)
+            new_state, loss = self.update_epoch(carry_state, transitions, epoch_key)
             return new_state, loss
             
         updated_state, losses = jax.lax.scan(epoch_step, train_state, epoch_keys)
@@ -471,4 +479,4 @@ class GeneralsPPOTrainer:
         if self.axis_name is not None:
             mean_reward = jax.lax.pmean(mean_reward, axis_name=self.axis_name)
         
-        return updated_state, next_states, next_obses, losses.mean(), mean_reward
+        return updated_state, next_states, next_obses, next_carry, next_bel, losses.mean(), mean_reward

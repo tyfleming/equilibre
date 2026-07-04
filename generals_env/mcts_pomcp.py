@@ -16,7 +16,8 @@ class POMCPSearch:
         self,
         key: jnp.ndarray,
         state: State,
-        obs_dict: Dict[int, Dict[str, jnp.ndarray]],
+        obs_grid: jnp.ndarray,    # (5, H, W) player observation
+        action_mask: jnp.ndarray, # (H, W, 4, 2) player mask
         params: Any,
         belief: BeliefState,
         player_idx: int,
@@ -36,10 +37,10 @@ class POMCPSearch:
         def sample_one(s_key):
             return tracker.sample_hypothesis(
                 s_key, belief, 
-                obs_dict[player_idx]["action_mask"][:, :, 0, 0], # visibility proxy
-                obs_dict[player_idx]["observation"][3].astype(jnp.int8), # cell types
-                obs_dict[player_idx]["observation"][4].astype(jnp.int8) - 1, # owners
-                obs_dict[player_idx]["observation"][0] + obs_dict[player_idx]["observation"][1], # troops
+                action_mask[:, :, 0, 0], # visibility proxy
+                obs_grid[3].astype(jnp.int8), # cell types
+                obs_grid[4].astype(jnp.int8) - 1, # owners
+                obs_grid[0] + obs_grid[1], # troops
                 player_idx
             )
             
@@ -76,22 +77,30 @@ class POMCPSearch:
                 flat_act1 = (r1 * self.env.width + c1) * 8 + d1 * 2
                 env_action1 = decode_flat_action(flat_act1, self.env.height, self.env.width)
                 
-                env_actions = jnp.stack([env_action, env_action1] if player_idx == 0 else [env_action1, env_action])
+                stacked_configs = jnp.stack([
+                    jnp.stack([env_action, env_action1]),
+                    jnp.stack([env_action1, env_action])
+                ])
+                env_actions = stacked_configs[player_idx]
                 
                 # Take first step
                 next_state, next_obs, _, _, _ = self.env.step(part_state, env_actions)
                 
                 # Rollout simulation for 'depth' steps using the policy network
+                # Initialize lookahead carry states
+                c0 = jnp.zeros((self.env.height, self.env.width, self.net.features))
+                c1 = jnp.zeros((self.env.height, self.env.width, self.net.features))
+
                 def step_fn(carry, step_key):
-                    s, obs = carry
+                    s, obs, l_c0, l_c1 = carry
                     
                     obs0 = obs[0]["observation"]
                     obs1 = obs[1]["observation"]
                     mask0 = obs[0]["action_mask"]
                     mask1 = obs[1]["action_mask"]
                     
-                    logits0, _ = self.net.apply(params, obs0)
-                    logits1, _ = self.net.apply(params, obs1)
+                    next_l_c0, (logits0, _) = self.net.apply(params, l_c0, obs0)
+                    next_l_c1, (logits1, _) = self.net.apply(params, l_c1, obs1)
                     
                     m0 = jnp.where(mask0.reshape(-1), logits0, -1e9)
                     m1 = jnp.where(mask1.reshape(-1), logits1, -1e9)
@@ -106,14 +115,16 @@ class POMCPSearch:
                     ], axis=0)
                     
                     s_next, obs_next, _, _, _ = self.env.step(s, actions)
-                    return (s_next, obs_next), None
+                    return (s_next, obs_next, next_l_c0, next_l_c1), None
                 
                 rollout_keys = jax.random.split(k_rollouts, depth)
-                (final_state, final_obs), _ = jax.lax.scan(step_fn, (next_state, next_obs), rollout_keys)
+                (final_state, final_obs, _, _), _ = jax.lax.scan(step_fn, (next_state, next_obs, c0, c1), rollout_keys)
                 
                 # Truncate and evaluate final state using neural value network
-                obs_self = final_obs[player_idx]["observation"]
-                _, val = self.net.apply(params, obs_self)
+                obs_self_stack = jnp.stack([final_obs[0]["observation"], final_obs[1]["observation"]])
+                obs_self = obs_self_stack[player_idx]
+                dummy_c = jnp.zeros((self.env.height, self.env.width, self.net.features))
+                _, (_, val) = self.net.apply(params, dummy_c, obs_self)
                 return val.squeeze()
 
             values = jax.vmap(simulate_particle)(jnp.arange(K))
