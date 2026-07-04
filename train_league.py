@@ -120,11 +120,12 @@ def main():
     parser.add_argument("--max_exploiter_steps", type=int, default=500, help="Force exploiter retirement after this many steps (0 disables)")
     parser.add_argument("--historical_eval_count", type=int, default=4, help="Historical policies sampled per evaluation (-1 means all)")
     parser.add_argument(
-        "--league_agent_mode", choices=("sequential", "vectorized"),
-        default="sequential",
+        "--league_agent_mode",
+        choices=("host_sequential", "sequential", "vectorized"),
+        default="host_sequential",
         help=(
-            "Execute the three learners sequentially to reduce peak HBM, or "
-            "vectorize them for higher-memory accelerators"
+            "Reuse one compiled learner from the host for minimum compiler "
+            "RAM, use lax.map sequential execution, or vectorize all learners"
         ),
     )
     
@@ -242,7 +243,7 @@ def main():
         enemy_troop_estimate=jnp.stack([single_beliefs.enemy_troop_estimate] * 3, axis=0)
     )
 
-    def train_population(
+    def train_population_device(
         states, env_states, env_obses, carry_states, beliefs, keys,
         opponent_params,
     ):
@@ -260,7 +261,7 @@ def main():
         )
 
     population_train_step = jax.jit(
-        train_population, donate_argnums=(0, 1, 2, 3, 4)
+        train_population_device, donate_argnums=(0, 1, 2, 3, 4)
     )
     
     # Define past checkpoints pool
@@ -306,15 +307,26 @@ def main():
         main_state.params, main_state.params, main_state.params
     )
     # Compile without consuming a rollout or applying a hidden optimizer step.
-    population_train_step = population_train_step.lower(
-        population_state,
-        population_env_states,
-        population_env_obses,
-        population_carry_states,
-        population_beliefs,
-        population_keys,
-        initial_opponents,
-    ).compile()
+    if args.league_agent_mode == "host_sequential":
+        population_train_step = jax.jit(trainer.train_step).lower(
+            tree_index(population_state, 0),
+            tree_index(population_env_states, 0),
+            tree_index(population_env_obses, 0),
+            tree_index(population_carry_states, 0),
+            tree_index(population_beliefs, 0),
+            population_keys[0],
+            tree_index(initial_opponents, 0),
+        ).compile()
+    else:
+        population_train_step = population_train_step.lower(
+            population_state,
+            population_env_states,
+            population_env_obses,
+            population_carry_states,
+            population_beliefs,
+            population_keys,
+            initial_opponents,
+        ).compile()
     print("Compilation complete!")
     print("-" * 60)
 
@@ -394,15 +406,37 @@ def main():
         population_carry_states = population_carry_states.at[:, :, 1].set(0)
         step_key, loop_key = jax.random.split(loop_key)
         population_keys = jax.random.split(step_key, 3)
-        population_state, population_env_states, population_env_obses, population_carry_states, population_beliefs, losses, rewards = population_train_step(
-            population_state,
-            population_env_states,
-            population_env_obses,
-            population_carry_states,
-            population_beliefs,
-            population_keys,
-            population_opponent_params,
-        )
+        if args.league_agent_mode == "host_sequential":
+            learner_outputs = []
+            for learner_index in range(3):
+                learner_outputs.append(population_train_step(
+                    tree_index(population_state, learner_index),
+                    tree_index(population_env_states, learner_index),
+                    tree_index(population_env_obses, learner_index),
+                    tree_index(population_carry_states, learner_index),
+                    tree_index(population_beliefs, learner_index),
+                    population_keys[learner_index],
+                    tree_index(population_opponent_params, learner_index),
+                ))
+            (
+                population_state,
+                population_env_states,
+                population_env_obses,
+                population_carry_states,
+                population_beliefs,
+                losses,
+                rewards,
+            ) = tuple(stack_tree(*items) for items in zip(*learner_outputs))
+        else:
+            population_state, population_env_states, population_env_obses, population_carry_states, population_beliefs, losses, rewards = population_train_step(
+                population_state,
+                population_env_states,
+                population_env_obses,
+                population_carry_states,
+                population_beliefs,
+                population_keys,
+                population_opponent_params,
+            )
         loss_m, loss_e, loss_l = losses
         rew_m, rew_e, rew_l = rewards
 

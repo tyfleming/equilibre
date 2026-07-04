@@ -310,7 +310,7 @@ cost-effective until league-level `pmap`/sharding is implemented.
   --retire_min_games 8 \
   --max_exploiter_steps 500 \
   --historical_eval_count 4 \
-  --league_agent_mode sequential
+  --league_agent_mode host_sequential
 ```
 
 ## 6. Smoke test before a long run
@@ -359,7 +359,7 @@ parameter shapes are reported and skipped.
 | `--process_id` | Manual zero-based worker process ID. |
 | `--trunk` | Compatibility flag; the recurrent trainer currently uses its fixed ConvGRU trunk. |
 | `--ent_coef` | Compatibility flag; currently not added separately to the EfficientZero loss. |
-| `--league_agent_mode` | `sequential` minimizes league HBM; `vectorized` favors high-memory GPU throughput. |
+| `--league_agent_mode` | `host_sequential` minimizes compiler RAM; `sequential` minimizes HBM inside one executable; `vectorized` favors high-memory GPU throughput. |
 
 Changing board dimensions, features, attention mode, chance-code count, or
 auxiliary-head structure changes parameter shapes and invalidates old
