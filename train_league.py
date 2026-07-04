@@ -78,6 +78,11 @@ def main():
     parser.add_argument("--steps", type=int, default=100, help="Total training steps")
     parser.add_argument("--save_interval", type=int, default=20, help="Interval to save checkpoints")
     parser.add_argument("--eval_interval", type=int, default=10, help="Interval to run evaluation duels")
+    parser.add_argument("--num_envs", type=int, default=4, help="Number of parallel environments")
+    parser.add_argument("--steps_per_rollout", type=int, default=32, help="PPO rollout step length")
+    parser.add_argument("--batch_size", type=int, default=64, help="SGD batch size")
+    parser.add_argument("--mountains", type=int, default=8, help="Number of mountains")
+    parser.add_argument("--cities", type=int, default=3, help="Number of neutral cities")
     
     args = parser.parse_args()
     
@@ -92,15 +97,14 @@ def main():
     print("-" * 60)
 
     # Initialize trainers (MainAgent, MainExploiter, LeagueExploiter)
-    # Using small environment config for fast local steps
     trainer = GeneralsPPOTrainer(
         height=args.height,
         width=args.width,
-        num_mountains=8,
-        num_cities=3,
-        num_envs=4,
-        steps_per_rollout=32,
-        batch_size=64
+        num_mountains=args.mountains,
+        num_cities=args.cities,
+        num_envs=args.num_envs,
+        steps_per_rollout=args.steps_per_rollout,
+        batch_size=args.batch_size
     )
     
     # Initialize rng keys
