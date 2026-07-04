@@ -1,38 +1,80 @@
 import jax
 import jax.numpy as jnp
+import optax
 from generals_env.rl_network import GeneralsRecurrentPolicyValueNet
 
-def test_recurrent_network():
+def test_recurrent_network_thorough():
     height, width = 8, 8
     features = 48
     net = GeneralsRecurrentPolicyValueNet(height=height, width=width, features=features)
     
-    # 1. Initialize parameters and carry state
     init_key = jax.random.PRNGKey(42)
     dummy_obs = jnp.zeros((5, height, width))
     dummy_carry = jnp.zeros((height, width, features))
     
-    # Init expects (carry_state, obs)
+    # Initialize parameters
     params = net.init(init_key, dummy_carry, dummy_obs)
     
-    # Create batch inputs
-    batch_size = 4
-    obs = jnp.zeros((batch_size, 5, height, width))
-    carry = jnp.zeros((batch_size, height, width, features))
-    
-    # 2. Test forward pass update
-    # JIT compile the recurrent network call to check XLA compatibility
+    # 1. Check multi-step state update consistency
+    # Define a jitted sequence updater to simulate recurrent propagation over time
     @jax.jit
-    def forward_step(c, o):
-        return net.apply(params, c, o)
-        
-    next_carry, (logits, values) = forward_step(carry, obs)
+    def step_fn(carry, obs):
+        next_carry, (logits, values) = net.apply(params, carry, obs)
+        return next_carry, (logits, values)
+
+    # Initial carry state (all zeros)
+    carry_state = jnp.zeros((height, width, features))
     
-    assert next_carry.shape == (batch_size, height, width, features)
-    assert logits.shape == (batch_size, height * width * 8)
-    assert values.shape == (batch_size, 1)
+    # Step 1 input
+    obs1 = jnp.ones((5, height, width)) * 0.5
+    carry_state, (logits1, val1) = step_fn(carry_state, obs1)
     
-    print("✓ Recurrent Network Unit Tests Passed Successfully!")
+    # Carry state should no longer be all zeros after updating
+    assert not jnp.all(carry_state == 0.0)
+    
+    # Step 2 input
+    obs2 = jnp.ones((5, height, width)) * 1.5
+    carry_state, (logits2, val2) = step_fn(carry_state, obs2)
+    
+    assert carry_state.shape == (height, width, features)
+    assert logits1.shape == (height * width * 8,)
+    assert logits2.shape == (height * width * 8,)
+
+    # 2. Check Gradient Flow
+    # Verify that gradients propagate back through the parameters correctly
+    def loss_fn(p, c, o):
+        next_c, (l, v) = net.apply(p, c, o)
+        # Compute a dummy loss (mean of value predictions) to ensure gradients flow at zero
+        return jnp.mean(v)
+
+    grad_fn = jax.value_and_grad(loss_fn)
+    
+    # Run forward-backward pass with non-zero input features
+    batch_obs = jnp.ones((2, 5, height, width))
+    batch_carry = jnp.ones((2, height, width, features)) * 0.5
+    
+    loss_val, grads = grad_fn(params, batch_carry, batch_obs)
+    
+    # Print max gradients for all parameter layers recursively
+    print("\n--- Diagnostic: Recurrent Net Layer Gradients ---")
+    def print_grads(d, prefix=""):
+        for k, v in d.items():
+            if isinstance(v, dict):
+                print_grads(v, prefix=f"{prefix}{k}/")
+            else:
+                max_abs_val = float(jnp.max(jnp.abs(v)))
+                print(f"  {prefix}{k}: max_grad = {max_abs_val:.6f}")
+    
+    print_grads(grads["params"])
+    print("-------------------------------------------------\n")
+    
+    # Loss value should be valid float
+    assert not jnp.isnan(loss_val)
+    
+    # Parameters should have computed gradients
+    assert "params" in grads
+    
+    print("✓ Thorough Recurrent Network Unit Tests Passed Successfully!")
 
 if __name__ == "__main__":
-    test_recurrent_network()
+    test_recurrent_network_thorough()

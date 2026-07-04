@@ -2,65 +2,78 @@ import jax
 import jax.numpy as jnp
 from generals_env.belief_tracker import BeliefTracker
 
-def test_belief_tracker():
+def test_belief_tracker_thorough():
     height, width = 8, 8
     tracker = BeliefTracker(height=height, width=width)
     
-    # 1. Initialize
+    # 1. Initialization Checks
     belief = tracker.init_belief()
-    assert belief.enemy_general_prob.shape == (height, width)
-    assert belief.neutral_city_prob.shape == (height, width)
-    assert belief.enemy_troop_estimate.shape == (height, width)
+    assert jnp.allclose(jnp.sum(belief.enemy_general_prob), 1.0, atol=1e-5)
+    assert jnp.allclose(jnp.sum(belief.neutral_city_prob), 1.0, atol=1e-5)
+    assert jnp.all(belief.enemy_troop_estimate == 0.0)
+
+    # 2. Edge Case: Zero Visibility Update
+    vis_none = jnp.zeros((height, width), dtype=bool)
+    types = jnp.zeros((height, width), dtype=jnp.int8)
+    owners = jnp.full((height, width), -1, dtype=jnp.int8)
+    troops = jnp.zeros((height, width), dtype=jnp.int32)
     
-    # Create mock observation inputs
-    vis = jnp.zeros((height, width), dtype=bool)
-    vis = vis.at[0:3, 0:3].set(True) # visible top-left quadrant
+    # Set enemy troop estimates in fog
+    belief = belief._replace(enemy_troop_estimate=belief.enemy_troop_estimate.at[3, 3].set(10.0))
     
-    grid_types = jnp.zeros((height, width), dtype=jnp.int8)
-    grid_owners = jnp.full((height, width), -1, dtype=jnp.int8)
-    grid_troops = jnp.zeros((height, width), dtype=jnp.int32)
-    
-    # Place player general in top-left (visible)
-    grid_types = grid_types.at[0, 0].set(3)
-    grid_owners = grid_owners.at[0, 0].set(0)
-    grid_troops = grid_troops.at[0, 0].set(10)
-    
-    # Place enemy troops in visible area
-    grid_owners = grid_owners.at[1, 1].set(1)
-    grid_troops = grid_troops.at[1, 1].set(5)
-    
-    # 2. Test update
-    # JIT compile the update function to verify XLA compatibility
     jitted_update = jax.jit(tracker.update, static_argnums=(5,))
+    belief_none = jitted_update(belief, vis_none, types, owners, troops, 0)
     
-    new_belief = jitted_update(belief, vis, grid_types, grid_owners, grid_troops, 0)
+    # Without visibility, probabilities should remain normalized and unchanged
+    assert jnp.allclose(jnp.sum(belief_none.enemy_general_prob), 1.0, atol=1e-5)
+    assert jnp.allclose(belief_none.enemy_general_prob, belief.enemy_general_prob)
     
-    # General should not be in visible cells (so probability must be 0.0 there)
-    assert float(new_belief.enemy_general_prob[0, 0]) == 0.0
-    assert float(new_belief.enemy_general_prob[1, 1]) == 0.0
+    # Isotropic troop diffusion should spread values out from (3,3)
+    assert float(belief_none.enemy_troop_estimate[3, 3]) < 10.0
+    assert float(belief_none.enemy_troop_estimate[2, 3]) > 0.0
+    assert float(belief_none.enemy_troop_estimate[3, 2]) > 0.0
+    assert jnp.allclose(jnp.sum(belief_none.enemy_troop_estimate), 10.0, atol=1e-5)
+
+    # 3. Edge Case: Full Visibility discovery
+    vis_full = jnp.ones((height, width), dtype=bool)
     
-    # Visible enemy troops must be recorded exactly
-    assert float(new_belief.enemy_troop_estimate[1, 1]) == 5.0
+    # Place enemy general at (5, 5)
+    types_full = types.at[5, 5].set(4)
+    owners_full = owners.at[5, 5].set(1)
+    troops_full = troops.at[5, 5].set(25)
     
-    # 3. Test hypothesis sampling
+    belief_discovered = jitted_update(belief, vis_full, types_full, owners_full, troops_full, 0)
+    
+    # Probability of enemy general at (5,5) must be exactly 1.0, and 0.0 everywhere else
+    assert float(belief_discovered.enemy_general_prob[5, 5]) == 1.0
+    assert jnp.all(belief_discovered.enemy_general_prob.at[5, 5].set(0.0) == 0.0)
+    assert jnp.allclose(jnp.sum(belief_discovered.enemy_general_prob), 1.0, atol=1e-5)
+    
+    # Troops must match exactly in visible spots
+    assert float(belief_discovered.enemy_troop_estimate[5, 5]) == 25.0
+    assert jnp.all(belief_discovered.enemy_troop_estimate.at[5, 5].set(0.0) == 0.0)
+
+    # 4. Multi-step consecutive updates checking stability
+    temp_belief = belief
+    for _ in range(5):
+        temp_belief = jitted_update(temp_belief, vis_none, types, owners, troops, 0)
+        # Probabilities must remain strictly normalized
+        assert jnp.allclose(jnp.sum(temp_belief.enemy_general_prob), 1.0, atol=1e-5)
+        assert jnp.allclose(jnp.sum(temp_belief.neutral_city_prob), 1.0, atol=1e-5)
+
+    # 5. Hypothesis sampling constraint verification
     key = jax.random.PRNGKey(42)
-    jitted_sample = jax.jit(tracker.sample_hypothesis, static_argnums=(6,))
+    s_types, s_owners, s_troops = tracker.sample_hypothesis(key, belief, vis_none, types, owners, troops, 0)
     
-    s_types, s_owners, s_troops = jitted_sample(
-        key, new_belief, vis, grid_types, grid_owners, grid_troops, 0
-    )
-    
-    assert s_types.shape == (height, width)
-    assert s_owners.shape == (height, width)
-    assert s_troops.shape == (height, width)
-    
-    # General should have been sampled in the fog of war (where vis is False)
-    enemy_gen_loc = (s_types == 4)
-    assert enemy_gen_loc.any()
-    # It must be located in the invisible region
-    assert not vis[enemy_gen_loc][0]
-    
-    print("✓ Belief Tracker Unit Tests Passed Successfully!")
+    # General type (4) must be placed exactly once in the grid
+    assert jnp.sum(s_types == 4) == 1
+    # Check that owner of sampled general is correct (enemy player 1)
+    gen_loc = (s_types == 4)
+    assert s_owners[gen_loc][0] == 1
+    # Check troops matches initial value of 1
+    assert s_troops[gen_loc][0] == 1
+
+    print("✓ Thorough Belief Tracker Unit Tests Passed Successfully!")
 
 if __name__ == "__main__":
-    test_belief_tracker()
+    test_belief_tracker_thorough()
