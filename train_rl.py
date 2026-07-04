@@ -37,6 +37,8 @@ def main():
     parser.add_argument("--features", type=int, default=48, help="Policy trunk channel count")
     parser.add_argument("--ppo_epochs", type=int, default=3, help="Optimization passes over each rollout")
     parser.add_argument("--precision", choices=("float32", "bfloat16"), default="float32", help="Neural-network compute precision")
+    parser.add_argument("--num_particles", type=int, default=32, help="Number of particles in POMCP search")
+    parser.add_argument("--depth", type=int, default=4, help="Rollout depth of POMCP search")
     
     args = parser.parse_args()
     
@@ -82,6 +84,8 @@ def main():
         features=args.features,
         ppo_epochs=args.ppo_epochs,
         precision=args.precision,
+        num_particles=args.num_particles,
+        depth=args.depth,
     )
 
     # Initialize RNG keys

@@ -25,8 +25,8 @@ def load_params(template_params, path):
 
 from functools import partial
 
-@partial(jax.jit, static_argnums=(0, 1))
-def _jitted_match(env, net, p0_params, p1_params, key):
+@partial(jax.jit, static_argnums=(0, 1, 5))
+def _jitted_match(env, net, p0_params, p1_params, key, max_steps=500):
     reset_key, loop_key = jax.random.split(key)
     state, obs = env.reset(reset_key)
     
@@ -79,22 +79,22 @@ def _jitted_match(env, net, p0_params, p1_params, key):
         step_fn,
         (state, obs, carry0, carry1, loop_key),
         None,
-        length=500
+        length=max_steps
     )
     return final_state
 
 
-@partial(jax.jit, static_argnums=(0, 1))
-def _jitted_matches(env, net, p0_params, p1_params, keys):
+@partial(jax.jit, static_argnums=(0, 1, 4))
+def _jitted_matches(env, net, p0_params, p1_params, max_steps, keys):
     """Evaluate a batch of independent matchups in one accelerator call."""
     return jax.vmap(
-        lambda p0, p1, key: _jitted_match(env, net, p0, p1, key)
+        lambda p0, p1, key: _jitted_match(env, net, p0, p1, key, max_steps)
     )(p0_params, p1_params, keys)
 
 
-def run_evaluation_matches(trainer, p0_params, p1_params, keys):
+def run_evaluation_matches(trainer, p0_params, p1_params, max_steps, keys):
     final_states = _jitted_matches(
-        trainer.env, trainer.net, p0_params, p1_params, keys
+        trainer.env, trainer.net, p0_params, p1_params, max_steps, keys
     )
     winners = np.asarray(final_states.winner)
     turns = np.asarray(final_states.turn)
@@ -108,12 +108,12 @@ def run_evaluation_matches(trainer, p0_params, p1_params, keys):
     ))
     return list(zip(winners, turns, p0_troops, p1_troops))
 
-def run_evaluation_match(trainer, p0_params, p1_params, key) -> Tuple[int, int, int, int]:
+def run_evaluation_match(trainer, p0_params, p1_params, max_steps, key) -> Tuple[int, int, int, int]:
     """
     Simulates a single evaluation match in JAX.
     Returns: (winner, turns, p0_troops, p1_troops)
     """
-    final_state = _jitted_match(trainer.env, trainer.net, p0_params, p1_params, key)
+    final_state = _jitted_match(trainer.env, trainer.net, p0_params, p1_params, key, max_steps)
     
     winner = int(final_state.winner)
     turns = int(final_state.turn)
@@ -141,6 +141,9 @@ def main():
     parser.add_argument("--features", type=int, default=48, help="Policy trunk channel count")
     parser.add_argument("--ppo_epochs", type=int, default=3, help="Optimization passes over each rollout")
     parser.add_argument("--precision", choices=("float32", "bfloat16"), default="float32", help="Neural-network compute precision")
+    parser.add_argument("--num_particles", type=int, default=32, help="Number of particles in POMCP search")
+    parser.add_argument("--depth", type=int, default=4, help="Rollout depth of POMCP search")
+    parser.add_argument("--eval_steps", type=int, default=500, help="Max steps for evaluation matches")
     
     args = parser.parse_args()
     
@@ -170,6 +173,8 @@ def main():
         features=args.features,
         ppo_epochs=args.ppo_epochs,
         precision=args.precision,
+        num_particles=args.num_particles,
+        depth=args.depth,
     )
     
     # Initialize rng keys
@@ -301,6 +306,7 @@ def main():
                 trainer,
                 batched_p0,
                 batched_p1,
+                args.eval_steps,
                 jax.random.split(eval_key, len(opponent_params)),
             )
             for opponent_name, result in zip(opponent_names, match_results):

@@ -96,9 +96,13 @@ class GeneralsPPOTrainer:
         features: int = 48,
         trunk: str = "residual",
         precision: str = "float32",
+        num_particles: int = 32,
+        depth: int = 4,
     ):
         self.height = height
         self.width = width
+        self.num_particles = num_particles
+        self.depth = depth
         self.num_envs = num_envs
         self.steps_per_rollout = steps_per_rollout
         self.ppo_epochs = ppo_epochs
@@ -191,7 +195,7 @@ class GeneralsPPOTrainer:
                 neutral_city_prob=belief.neutral_city_prob[p_idx],
                 enemy_troop_estimate=belief.enemy_troop_estimate[p_idx]
             )
-            return search_engine.search(opt_keys[p_idx], state, obs_stack[p_idx], mask_stack[p_idx], params, p_belief, p_idx, K=2, depth=4)
+            return search_engine.search(opt_keys[p_idx], state, obs_stack[p_idx], mask_stack[p_idx], params, p_belief, p_idx, K=self.num_particles, depth=self.depth)
             
         best_options = jax.vmap(run_search)(jnp.arange(2))
         
