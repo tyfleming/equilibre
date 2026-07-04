@@ -105,7 +105,29 @@ with open("training.log", "w") as log:
     log.write("--- Starting PPO Training Simulation ---\n")
 
 proc = subprocess.Popen(
-    [sys.executable, "train_rl.py", "--num_envs", "64", "--batch_size", "256", "--precision", "bfloat16"],
+    [
+        sys.executable, "train_rl.py",
+        "--height", "18",
+        "--width", "18",
+        "--mountains", "28",
+        "--cities", "12",
+        "--num_envs", "64",
+        "--steps_per_rollout", "128",
+        "--steps", "1000",
+        "--learning_rate", "2.5e-4",
+        "--batch_size", "256",
+        "--ent_coef", "0.01",
+        "--save_interval", "100",
+        "--save_path", "checkpoints/generals_ppo.params",
+        "--reward_shaping_coef", "1e-5",
+        "--offensive_shaping_coef", "5e-5",
+        "--devices", "0",
+        "--attention", "axial",
+        "--trunk", "residual",
+        "--features", "48",
+        "--ppo_epochs", "3",
+        "--precision", "bfloat16"
+    ],
     stdout=open("training.log", "a"),
     stderr=open("training.log", "a")
 )
@@ -147,7 +169,27 @@ with open("league.log", "w") as log:
     log.write("--- Starting AlphaStar League Manager ---\n")
 
 proc = subprocess.Popen(
-    [sys.executable, "train_league.py", "--num_envs", "64", "--precision", "bfloat16"],
+    [
+        sys.executable, "train_league.py",
+        "--height", "18",
+        "--width", "18",
+        "--steps", "100",
+        "--save_interval", "20",
+        "--eval_interval", "10",
+        "--num_envs", "64",
+        "--steps_per_rollout", "32",
+        "--batch_size", "64",
+        "--mountains", "28",
+        "--cities", "12",
+        "--reward_shaping_coef", "1e-5",
+        "--offensive_shaping_coef", "5e-5",
+        "--log_interval", "5",
+        "--attention", "axial",
+        "--trunk", "residual",
+        "--features", "48",
+        "--ppo_epochs", "3",
+        "--precision", "bfloat16"
+    ],
     stdout=open("league.log", "a"),
     stderr=open("league.log", "a")
 )
