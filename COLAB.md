@@ -52,9 +52,12 @@ token = userdata.get('GITHUB_TOKEN')
 
 ---
 
-## 4. TPU Core Initialization (Only needed for TPU Runtimes)
+## 4. TPU Core Initialization (Required ONLY if running training INSIDE notebook)
 
-If you selected the **TPU** runtime, run this cell at the start of your notebook to connect JAX to the TPU worker nodes:
+> [!IMPORTANT]
+> **TPU Allocation Strategy**:
+> *   If you want to run training **directly in the notebook cell** (to view logs inline in real-time), run this initialization cell.
+> *   If you want to run training **in the background** (using subprocesses in Section 6), **skip this cell**. If JAX is initialized in the notebook kernel, background scripts will crash with a `TPU already in use` error. If you ran this cell by mistake, restart the runtime via **Runtime -> Restart session**.
 
 ```python
 import jax
@@ -74,12 +77,6 @@ print(f"JAX Default Device: {jax.devices()[0]}")
 
 ## 5. Running the System & Math Verification Suite on TPU
 
-> [!WARNING]
-> **TPU Single-Process Lock**: Google Cloud TPU clients only allow one active process to connect to the TPU hardware at a time. If the Colab notebook kernel has already initialized JAX, launching separate subprocess commands using `!python ...` will crash with a `TPU already in use` error.
-> 
-> Choose one of the two options below to run your tests successfully:
-
-### Option A: Run inside the Notebook Process (Recommended for TPU)
 Import the test routines directly into your notebook cell to run them inside the same process as the TPU client:
 
 ```python
@@ -111,37 +108,92 @@ from tests.test_league_robustness import test_league_robustness
 test_league_robustness()
 ```
 
-### Option B: Run shell commands with CPU Fallback
-Force python subprocesses to execute on the host CPU rather than locking onto the busy TPU device:
-
-```bash
-# Force JAX to use the CPU backend for verification scripts
-!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_ez_representation.py
-!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_ez_bounds.py
-!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_ez_gradient_isolation.py
-!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_belief_math.py
-!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_pathfinder_extreme.py
-!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_league_robustness.py
-!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_pomcp.py
-```
-
 ---
 
 ## 6. Starting Training Simulations
 
-Launch training in the background and redirect output logs. 
+Select one of the two strategies below depending on how you want to run the simulations. Both single-agent and league modes update `league_stats.json` for live dashboard rendering.
 
-> [!NOTE]
-> **Dashboard Compatibility**: Both training modes write to `league_stats.json`. Option A (Single-agent PPO) logs its curves under all three league agent slots (Main, Exploiter, and League) so the visual dashboard plots render training loss and reward progression identically for both modes.
+### Strategy A: Run Directly in the Notebook (Recommended for TPU)
+This strategy runs training inline in the notebook process, avoiding TPU claim collisions:
 
-### Option A: Standard PPO RL Trainer (`train_rl.py`)
+#### Run Standard PPO RL Trainer (`train_rl.py`):
+```python
+import sys
+import argparse
+
+# Override command-line arguments manually
+sys.argv = [
+    "train_rl.py",
+    "--height", "18",
+    "--width", "18",
+    "--mountains", "28",
+    "--cities", "12",
+    "--num_envs", "64",
+    "--steps_per_rollout", "128",
+    "--steps", "1000",
+    "--learning_rate", "2.5e-4",
+    "--batch_size", "256",
+    "--ent_coef", "0.01",
+    "--save_interval", "100",
+    "--save_path", "checkpoints/generals_ppo.params",
+    "--reward_shaping_coef", "1e-5",
+    "--offensive_shaping_coef", "5e-5",
+    "--devices", "0",
+    "--attention", "axial",
+    "--trunk", "residual",
+    "--features", "48",
+    "--ppo_epochs", "3",
+    "--precision", "bfloat16"
+]
+
+from train_rl import main
+main()
+```
+
+#### Run AlphaStar League Manager Population (`train_league.py`):
+```python
+import sys
+
+sys.argv = [
+    "train_league.py",
+    "--height", "18",
+    "--width", "18",
+    "--steps", "100",
+    "--save_interval", "20",
+    "--eval_interval", "10",
+    "--num_envs", "64",
+    "--steps_per_rollout", "32",
+    "--batch_size", "64",
+    "--mountains", "28",
+    "--cities", "12",
+    "--reward_shaping_coef", "1e-5",
+    "--offensive_shaping_coef", "5e-5",
+    "--log_interval", "5",
+    "--attention", "axial",
+    "--trunk", "residual",
+    "--features", "48",
+    "--ppo_epochs", "3",
+    "--precision", "bfloat16"
+]
+
+from train_league import main
+main()
+```
+
+---
+
+### Strategy B: Run as a Background Subprocess (GPU Only)
+If you are on a GPU runtime, you can run training as a background subprocess. 
+
+> [!WARNING]
+> Do NOT use this strategy on TPU if the notebook process has already run the TPU Initialization cell (Section 4).
+
 ```python
 import subprocess
 import sys
 
-with open("training.log", "w") as log:
-    log.write("--- Starting PPO Training Simulation ---\n")
-
+# Start Option A PPO Trainer in background
 proc = subprocess.Popen(
     [
         sys.executable, "train_rl.py",
@@ -166,95 +218,11 @@ proc = subprocess.Popen(
         "--ppo_epochs", "3",
         "--precision", "bfloat16"
     ],
-    stdout=open("training.log", "a"),
-    stderr=open("training.log", "a")
+    stdout=open("training.log", "w"),
+    stderr=open("training.log", "w")
 )
-print("PPO training started in the background. Tail logs with: !tail -n 20 training.log")
+print("Training started in background. Logs are written to training.log.")
 ```
-
-#### Full Subprocess Parameters for Option A (`train_rl.py`):
-| Parameter | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `--height` | `int` | `18` | Grid height of the game map |
-| `--width` | `int` | `18` | Grid width of the game map |
-| `--mountains` | `int` | `28` | Number of obstacles (mountains) generated |
-| `--cities` | `int` | `12` | Number of neutral conquerable cities |
-| `--num_envs` | `int` | `16` | Total parallel environments (scale to 64 or 128 for accelerators) |
-| `--steps_per_rollout`| `int` | `128` | PPO rollout step limit before optimization updates |
-| `--steps` | `int` | `1000`| Total training rollout iterations |
-| `--learning_rate` | `float`| `2.5e-4` | Learning rate for the Adam optimizer |
-| `--batch_size` | `int` | `256` | Minibatch size for SGD updates |
-| `--ent_coef` | `float`| `0.01` | Policy entropy coefficient to encourage exploration |
-| `--save_interval` | `int` | `100` | Step interval at which network weights are saved |
-| `--save_path` | `str` | `"checkpoints/generals_ppo.params"` | Output path for parameter checkpoint saving |
-| `--reward_shaping_coef`| `float`| `1e-5`| Weight for defensive reward shaping potentials |
-| `--offensive_shaping_coef`| `float`| `5e-5`| Weight for offensive reward shaping potentials |
-| `--devices` | `int` | `0` | Parameters replicated onto cores (0 = auto-detect all local devices) |
-| `--attention` | `str` | `"axial"`| Spatial attention mixer type: `axial`, `global`, or `none` |
-| `--trunk` | `str` | `"residual"` | Policy trunk type: `residual`, `separable`, or `legacy` |
-| `--features` | `int` | `48` | Feature channels in ConvGRU spatial memory and convolution trunk |
-| `--ppo_epochs` | `int` | `3` | Optimization epochs run over each rollout dataset |
-| `--precision` | `str` | `"float32"`| Compute precision: `float32` or `bfloat16` (highly recommended for TPU) |
-
----
-
-### Option B: AlphaStar League Manager Population (`train_league.py`)
-```python
-import subprocess
-import sys
-
-with open("league.log", "w") as log:
-    log.write("--- Starting AlphaStar League Manager ---\n")
-
-proc = subprocess.Popen(
-    [
-        sys.executable, "train_league.py",
-        "--height", "18",
-        "--width", "18",
-        "--steps", "100",
-        "--save_interval", "20",
-        "--eval_interval", "10",
-        "--num_envs", "64",
-        "--steps_per_rollout", "32",
-        "--batch_size", "64",
-        "--mountains", "28",
-        "--cities", "12",
-        "--reward_shaping_coef", "1e-5",
-        "--offensive_shaping_coef", "5e-5",
-        "--log_interval", "5",
-        "--attention", "axial",
-        "--trunk", "residual",
-        "--features", "48",
-        "--ppo_epochs", "3",
-        "--precision", "bfloat16"
-    ],
-    stdout=open("league.log", "a"),
-    stderr=open("league.log", "a")
-)
-print("League training started in the background. Tail logs with: !tail -n 20 league.log")
-```
-
-#### Full Subprocess Parameters for Option B (`train_league.py`):
-| Parameter | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `--height` | `int` | `18` | Grid height of the game map |
-| `--width` | `int` | `18` | Grid width of the game map |
-| `--steps` | `int` | `100` | Total training iterations |
-| `--save_interval` | `int` | `20` | Step interval at which new checkpoints are generated for the matchmaking pool |
-| `--eval_interval` | `int` | `10` | Step interval to freeze parameters and run ELO evaluation duels |
-| `--num_envs` | `int` | `4` | Total parallel environments |
-| `--steps_per_rollout`| `int` | `32` | Rollout steps collected before league gradient updates |
-| `--batch_size` | `int` | `64` | Minibatch size for SGD updates |
-| `--mountains` | `int` | `28` | Number of obstacles (mountains) generated |
-| `--cities` | `int` | `12` | Number of neutral conquerable cities |
-| `--reward_shaping_coef`| `float`| `1e-5`| Weight for defensive reward shaping potentials |
-| `--offensive_shaping_coef`| `float`| `5e-5`| Weight for offensive reward shaping potentials |
-| `--log_interval` | `int` | `5` | Step interval at which logs are flushed to disk |
-| `--attention` | `str` | `"axial"`| Spatial attention mixer type: `axial`, `global`, or `none` |
-| `--trunk` | `str` | `"residual"` | Policy trunk type: `residual`, `separable`, or `legacy` |
-| `--features` | `int` | `48` | Feature channels in ConvGRU spatial memory and convolution trunk |
-| `--ppo_epochs` | `int` | `3` | Optimization epochs run over each rollout dataset |
-| `--precision` | `str` | `"float32"`| Compute precision: `float32` or `bfloat16` (highly recommended for TPU) |
 
 ---
 
