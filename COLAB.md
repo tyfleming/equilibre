@@ -72,19 +72,57 @@ print(f"JAX Default Device: {jax.devices()[0]}")
 
 ---
 
-## 5. Running the System & Math Verification Suite
+## 5. Running the System & Math Verification Suite on TPU
 
-Verify that all mathematical models, pathfinders, gradient constraints, and league mechanisms compile correctly on the Colab VM:
+> [!WARNING]
+> **TPU Single-Process Lock**: Google Cloud TPU clients only allow one active process to connect to the TPU hardware at a time. If the Colab notebook kernel has already initialized JAX, launching separate subprocess commands using `!python ...` will crash with a `TPU already in use` error.
+> 
+> Choose one of the two options below to run your tests successfully:
+
+### Option A: Run inside the Notebook Process (Recommended for TPU)
+Import the test routines directly into your notebook cell to run them inside the same process as the TPU client:
+
+```python
+import sys
+sys.path.append(".")
+
+# 1. Run SimSiam representation gradients test
+from tests.test_ez_representation import test_ez_representation_gradients
+test_ez_representation_gradients()
+
+# 2. Run numerical bounds & baseline checks
+from tests.test_ez_bounds import test_ez_numerical_bounds
+test_ez_numerical_bounds()
+
+# 3. Run stop-gradient isolation checks
+from tests.test_ez_gradient_isolation import test_ez_gradient_isolation
+test_ez_gradient_isolation()
+
+# 4. Run belief tracker advanced maths
+from tests.test_belief_math import test_belief_tracker_math
+test_belief_tracker_math()
+
+# 5. Run pathfinder entrapment edge-cases
+from tests.test_pathfinder_extreme import test_pathfinder_extreme_fallback
+test_pathfinder_extreme_fallback()
+
+# 6. Run ELO draw updates & parameter parity
+from tests.test_league_robustness import test_league_robustness
+test_league_robustness()
+```
+
+### Option B: Run shell commands with CPU Fallback
+Force python subprocesses to execute on the host CPU rather than locking onto the busy TPU device:
 
 ```bash
-# Run the complete test suite
-!PYTHONPATH=. python tests/test_ez_representation.py
-!PYTHONPATH=. python tests/test_ez_bounds.py
-!PYTHONPATH=. python tests/test_ez_gradient_isolation.py
-!PYTHONPATH=. python tests/test_belief_math.py
-!PYTHONPATH=. python tests/test_pathfinder_extreme.py
-!PYTHONPATH=. python tests/test_league_robustness.py
-!PYTHONPATH=. python tests/test_pomcp.py
+# Force JAX to use the CPU backend for verification scripts
+!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_ez_representation.py
+!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_ez_bounds.py
+!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_ez_gradient_isolation.py
+!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_belief_math.py
+!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_pathfinder_extreme.py
+!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_league_robustness.py
+!JAX_PLATFORMS=cpu PYTHONPATH=. python tests/test_pomcp.py
 ```
 
 ---
@@ -151,7 +189,7 @@ print("PPO training started in the background. Tail logs with: !tail -n 20 train
 | `--save_path` | `str` | `"checkpoints/generals_ppo.params"` | Output path for parameter checkpoint saving |
 | `--reward_shaping_coef`| `float`| `1e-5`| Weight for defensive reward shaping potentials |
 | `--offensive_shaping_coef`| `float`| `5e-5`| Weight for offensive reward shaping potentials |
-| `--devices` | `int` | `0` | Accelerators to replicate onto (0 = auto-detect all cores) |
+| `--devices` | `int` | `0` | Parameters replicated onto cores (0 = auto-detect all local devices) |
 | `--attention` | `str` | `"axial"`| Spatial attention mixer type: `axial`, `global`, or `none` |
 | `--trunk` | `str` | `"residual"` | Policy trunk type: `residual`, `separable`, or `legacy` |
 | `--features` | `int` | `48` | Feature channels in ConvGRU spatial memory and convolution trunk |
