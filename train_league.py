@@ -120,7 +120,7 @@ def main():
     
     # Vectorized environments for active agents
     vmap_reset = jax.vmap(trainer.env.reset)
-    reset_keys = jax.random.split(env_key, 4)
+    reset_keys = jax.random.split(env_key, args.num_envs)
     
     main_env_states, main_env_obses = vmap_reset(reset_keys)
     exp_env_states, exp_env_obses = vmap_reset(reset_keys)
