@@ -83,19 +83,48 @@ print(f"JAX Default Device: {jax.devices()[0]}")
 
 ## 4. Starting League Training (Colab Notebook Cell 3)
 
-Run the league trainer in the background. Because we compile using `jax.jit`, the rollout and training processes will fully compile and execute on your GPU/TPU:
+We start the training script in the background and redirect all stdout and stderr output to a log file (`league_training.log`). This prevents the process from freezing due to filled system output buffers:
 
 ```python
-# Run training in background so we can host the dashboard server in the same runtime
+# Run training in background and redirect output to a log file
 import subprocess
 
+log_file = open("league_training.log", "w")
 training_proc = subprocess.Popen(
     ["python", "train_league.py", "--steps", "5000", "--height", "15", "--width", "15", "--num_envs", "128"],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
+    stdout=log_file,
+    stderr=log_file,
     text=True
 )
-print("League training started in background.")
+print("League training started in background. Logs are written to league_training.log.")
+```
+
+---
+
+## 4b. Verifying Training Status & Logs
+
+To check if the background training process is running correctly or if it crashed on startup, execute this cell:
+
+```python
+import time
+
+# Wait 3 seconds to let compilation/startup finish
+time.sleep(3)
+
+exit_code = training_proc.poll()
+if exit_code is None:
+    print("✓ League training is running successfully in the background!")
+else:
+    print(f"✗ League training crashed. Exit code: {exit_code}")
+    print("--- Start of Crash Logs ---")
+    with open("league_training.log", "r") as f:
+        print(f.read())
+```
+
+To tail the logs dynamically and see the live ELO and Loss steps, run this:
+
+```bash
+!tail -n 20 league_training.log
 ```
 
 ---
