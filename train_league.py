@@ -15,15 +15,12 @@ def save_params(params, path):
     with open(path, "wb") as f:
         f.write(bytes_data)
 
-def load_params(trainer, path, init_key):
-    # Get a dummy params structure to load into
-    dummy_obs = jnp.zeros((5, trainer.height, trainer.width))
-    params = trainer.net.init(init_key, dummy_obs)
+def load_params(template_params, path):
     if os.path.exists(path):
         with open(path, "rb") as f:
             bytes_data = f.read()
-        params = flax.serialization.from_bytes(params, bytes_data)
-    return params
+        return flax.serialization.from_bytes(template_params, bytes_data)
+    return template_params
 
 from functools import partial
 
@@ -223,7 +220,7 @@ def main():
                 # Select a random historical checkpoint
                 ckpt_name = checkpoint_pool[np.random.choice(len(checkpoint_pool))]
                 ckpt_path = f"checkpoints/{ckpt_name}.params"
-                ckpt_params = load_params(trainer, ckpt_path, eval_key)
+                ckpt_params = load_params(main_state.params, ckpt_path)
                 
                 # Duel MainAgent vs past version
                 w, t, p0_t, p1_t = run_evaluation_match(
