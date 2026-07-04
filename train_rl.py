@@ -156,6 +156,9 @@ def main():
     print("Starting training rollouts...")
     t_loop_start = time.time()
     
+    from generals_env.league import LeagueManager
+    league = LeagueManager()
+    
     log_start = time.time()
     log_step = 0
     for step in range(1, args.steps + 1):
@@ -180,6 +183,7 @@ def main():
                 f"Mean Reward: {float(shown_reward):7.4f} | "
                 f"SPS: {sps:6.1f}"
             )
+            league.log_training_step(step, shown_loss, shown_loss, shown_loss, shown_reward, shown_reward, shown_reward)
             log_start, log_step = time.time(), step
             
         # Save checkpoints

@@ -91,9 +91,12 @@ Verify that all mathematical models, pathfinders, gradient constraints, and leag
 
 ## 6. Starting Training Simulations
 
-Launch training in the background and redirect output logs:
+Launch training in the background and redirect output logs. 
 
-### Option A: Standard PPO RL Trainer
+> [!NOTE]
+> **Dashboard Compatibility**: Both training modes write to `league_stats.json`. Option A (Single-agent PPO) logs its curves under all three league agent slots (Main, Exploiter, and League) so the visual dashboard plots render training loss and reward progression identically for both modes.
+
+### Option A: Standard PPO RL Trainer (`train_rl.py`)
 ```python
 import subprocess
 import sys
@@ -109,7 +112,33 @@ proc = subprocess.Popen(
 print("PPO training started in the background. Tail logs with: !tail -n 20 training.log")
 ```
 
-### Option B: AlphaStar League Manager Population
+#### Full Subprocess Parameters for Option A (`train_rl.py`):
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--height` | `int` | `18` | Grid height of the game map |
+| `--width` | `int` | `18` | Grid width of the game map |
+| `--mountains` | `int` | `28` | Number of obstacles (mountains) generated |
+| `--cities` | `int` | `12` | Number of neutral conquerable cities |
+| `--num_envs` | `int` | `16` | Total parallel environments (scale to 64 or 128 for accelerators) |
+| `--steps_per_rollout`| `int` | `128` | PPO rollout step limit before optimization updates |
+| `--steps` | `int` | `1000`| Total training rollout iterations |
+| `--learning_rate` | `float`| `2.5e-4` | Learning rate for the Adam optimizer |
+| `--batch_size` | `int` | `256` | Minibatch size for SGD updates |
+| `--ent_coef` | `float`| `0.01` | Policy entropy coefficient to encourage exploration |
+| `--save_interval` | `int` | `100` | Step interval at which network weights are saved |
+| `--save_path` | `str` | `"checkpoints/generals_ppo.params"` | Output path for parameter checkpoint saving |
+| `--reward_shaping_coef`| `float`| `1e-5`| Weight for defensive reward shaping potentials |
+| `--offensive_shaping_coef`| `float`| `5e-5`| Weight for offensive reward shaping potentials |
+| `--devices` | `int` | `0` | Accelerators to replicate onto (0 = auto-detect all cores) |
+| `--attention` | `str` | `"axial"`| Spatial attention mixer type: `axial`, `global`, or `none` |
+| `--trunk` | `str` | `"residual"` | Policy trunk type: `residual`, `separable`, or `legacy` |
+| `--features` | `int` | `48` | Feature channels in ConvGRU spatial memory and convolution trunk |
+| `--ppo_epochs` | `int` | `3` | Optimization epochs run over each rollout dataset |
+| `--precision` | `str` | `"float32"`| Compute precision: `float32` or `bfloat16` (highly recommended for TPU) |
+
+---
+
+### Option B: AlphaStar League Manager Population (`train_league.py`)
 ```python
 import subprocess
 import sys
@@ -124,6 +153,28 @@ proc = subprocess.Popen(
 )
 print("League training started in the background. Tail logs with: !tail -n 20 league.log")
 ```
+
+#### Full Subprocess Parameters for Option B (`train_league.py`):
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--height` | `int` | `18` | Grid height of the game map |
+| `--width` | `int` | `18` | Grid width of the game map |
+| `--steps` | `int` | `100` | Total training iterations |
+| `--save_interval` | `int` | `20` | Step interval at which new checkpoints are generated for the matchmaking pool |
+| `--eval_interval` | `int` | `10` | Step interval to freeze parameters and run ELO evaluation duels |
+| `--num_envs` | `int` | `4` | Total parallel environments |
+| `--steps_per_rollout`| `int` | `32` | Rollout steps collected before league gradient updates |
+| `--batch_size` | `int` | `64` | Minibatch size for SGD updates |
+| `--mountains` | `int` | `28` | Number of obstacles (mountains) generated |
+| `--cities` | `int` | `12` | Number of neutral conquerable cities |
+| `--reward_shaping_coef`| `float`| `1e-5`| Weight for defensive reward shaping potentials |
+| `--offensive_shaping_coef`| `float`| `5e-5`| Weight for offensive reward shaping potentials |
+| `--log_interval` | `int` | `5` | Step interval at which logs are flushed to disk |
+| `--attention` | `str` | `"axial"`| Spatial attention mixer type: `axial`, `global`, or `none` |
+| `--trunk` | `str` | `"residual"` | Policy trunk type: `residual`, `separable`, or `legacy` |
+| `--features` | `int` | `48` | Feature channels in ConvGRU spatial memory and convolution trunk |
+| `--ppo_epochs` | `int` | `3` | Optimization epochs run over each rollout dataset |
+| `--precision` | `str` | `"float32"`| Compute precision: `float32` or `bfloat16` (highly recommended for TPU) |
 
 ---
 
