@@ -25,7 +25,9 @@ def build_training_command(
         parsed.extend([
             "--save_path", str(Path(run_dir) / "checkpoints" / "model.params")
         ])
-    return ["python", f"/root/equilibre/{TRAINING_SCRIPTS[mode]}", *parsed]
+    return [
+        "python", "-u", f"/root/equilibre/{TRAINING_SCRIPTS[mode]}", *parsed
+    ]
 
 
 def validate_modal_configuration(mode: str, gpu: str, arguments: str) -> None:

@@ -9,7 +9,7 @@ from generals_env.modal_runner import (
 
 def test_rl_modal_command_adds_persistent_checkpoint():
     command = build_training_command("rl", "--steps 10", "/data/runs/test")
-    assert command[:2] == ["python", "/root/equilibre/train_rl.py"]
+    assert command[:3] == ["python", "-u", "/root/equilibre/train_rl.py"]
     assert command[-2:] == [
         "--save_path", "/data/runs/test/checkpoints/model.params"
     ]
@@ -28,7 +28,7 @@ def test_league_runs_from_persistent_working_directory():
         "league", "--steps 10 --no-resume", "/data/runs/league"
     )
     assert command == [
-        "python", "/root/equilibre/train_league.py",
+        "python", "-u", "/root/equilibre/train_league.py",
         "--steps", "10", "--no-resume",
     ]
 

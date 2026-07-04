@@ -356,6 +356,20 @@ uv sync --extra modal
 uv run --extra modal modal setup
 ```
 
+Run the complete A10 smoke-test sequence—including launch, Volume inspection,
+download, and log validation—with one dedicated script:
+
+```bash
+uv run --extra modal python scripts/run_modal_smoke.py --setup
+```
+
+After initial authentication, omit `--setup`. Override resources when needed:
+
+```bash
+uv run --extra modal python scripts/run_modal_smoke.py \
+  --gpu L40S --cpu 12 --memory 49152
+```
+
 Start detached single-policy training on an L40S:
 
 ```bash
@@ -419,6 +433,22 @@ Single-policy checkpoints default to `checkpoints/model.params`. League
 checkpoints and `league_stats.json` are written into the same persistent run
 directory. The remote function has Modal's maximum 24-hour execution timeout;
 use checkpoints and repeated detached runs for longer training.
+
+Training stdout is unbuffered. For a detached run, stream live step output with:
+
+```bash
+uv run --extra modal modal app logs equilibre-training -f --timestamps
+```
+
+Open Modal's live application dashboard—including GPU utilization, memory, and
+power metrics—with:
+
+```bash
+uv run --extra modal modal app dashboard equilibre-training
+```
+
+Set league `--log_interval 1` for feedback every outer step; larger values
+reduce host synchronization and JSON writes during long throughput runs.
 
 For this environment-heavy workload, increase `--cpu` alongside `--num_envs`.
 If Modal reports low GPU utilization with saturated CPU, add CPU cores. If GPU

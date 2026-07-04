@@ -71,6 +71,7 @@ def train(
     command = build_training_command(mode, arguments, str(run_dir))
     environment = os.environ.copy()
     environment["PYTHONPATH"] = REMOTE_SOURCE
+    environment["PYTHONUNBUFFERED"] = "1"
     # Dedicated Modal GPUs benefit from one large allocation rather than many
     # incremental CUDA allocations. Leave headroom for CUDA/XLA workspaces.
     environment["XLA_PYTHON_CLIENT_PREALLOCATE"] = "true"
