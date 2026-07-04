@@ -19,6 +19,7 @@ class Transition(NamedTuple):
     search_actions: jnp.ndarray # (2,) target action chosen by POMCP search
     search_values: jnp.ndarray  # (2,) target value chosen by POMCP search
     carry_states: jnp.ndarray   # (2, H, W, features)
+    options: jnp.ndarray        # (2,) chosen options
 
 class TrainState(NamedTuple):
     params: Any
@@ -263,7 +264,8 @@ class GeneralsPPOTrainer:
             action_masks=mask_stack[..., 0].reshape(2, -1),
             search_actions=search_actions,
             search_values=search_values,
-            carry_states=carry_states
+            carry_states=carry_states,
+            options=best_options
         )
         
         return state_next, obs_next, next_carry_states, next_beliefs, transition
@@ -296,14 +298,17 @@ class GeneralsPPOTrainer:
     def loss_fn(
         self,
         params: Any,
-        carry_states: jnp.ndarray, # (B, P, H, W, features)
-        obs: jnp.ndarray,          # (B, P, 5, H, W)
-        search_actions: jnp.ndarray, # (B, P)
-        search_values: jnp.ndarray,  # (B, P)
-        action_masks: jnp.ndarray  # (B, P, H, W, 4, 2)
-    ) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray]]:
+        carry_states: jnp.ndarray,      # (B, P, H, W, features)
+        obs: jnp.ndarray,               # (B, P, 5, H, W)
+        search_actions: jnp.ndarray,    # (B, P)
+        search_values: jnp.ndarray,     # (B, P)
+        action_masks: jnp.ndarray,      # (B, P, H, W, 4, 2)
+        options: jnp.ndarray,           # (B, P)
+        rewards: jnp.ndarray,           # (B, P)
+        next_carry_states: jnp.ndarray  # (B, P, H, W, features)
+    ) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]]:
         """
-        MuZero Policy/Value Target Loss.
+        BSV-EZ Hybrid Loss (SimSiam Representation + Value Prefix + MuZero Targets).
         """
         B, P, C, H, W = obs.shape
         flat_obs = obs.reshape(B * P, C, H, W)
@@ -333,8 +338,41 @@ class GeneralsPPOTrainer:
         # 2. Value Loss: MSE with respect to search values
         vf_loss = 0.5 * jnp.square(values - search_values).mean()
         
-        total_loss = pi_loss + self.vf_coef * vf_loss
-        return total_loss, (pi_loss, vf_loss)
+        # 3. Dynamics Model Evaluation
+        flat_options = options.reshape(-1)
+        pred_next_carry, pred_rewards = self.net.apply(
+            params,
+            flat_carry,
+            flat_options,
+            method=self.net.dynamics_model
+        )
+        
+        # 4. Self-Supervised Consistency Loss (SimSiam Representation)
+        # Project predicted next carry states
+        proj_pred = self.net.apply(
+            params,
+            pred_next_carry,
+            method=self.net.project
+        )
+        
+        # Project actual next carry states (stop-gradient to prevent representation collapse)
+        flat_next_carry_target = jax.lax.stop_gradient(next_carry_states.reshape(B * P, H, W, features))
+        proj_target = self.net.apply(
+            params,
+            flat_next_carry_target,
+            method=self.net.project
+        )
+        
+        # Cosine similarity loss (negated because we minimize loss)
+        proj_pred_norm = proj_pred / (jnp.linalg.norm(proj_pred, axis=-1, keepdims=True) + 1e-8)
+        proj_target_norm = proj_target / (jnp.linalg.norm(proj_target, axis=-1, keepdims=True) + 1e-8)
+        rep_loss = -jnp.sum(proj_pred_norm * proj_target_norm, axis=-1).mean()
+        
+        # 5. Value Prefix Loss (MSE vs actual environment step rewards)
+        prefix_loss = 0.5 * jnp.square(pred_rewards - rewards.reshape(-1)).mean()
+        
+        total_loss = pi_loss + self.vf_coef * vf_loss + 0.1 * rep_loss + 0.1 * prefix_loss
+        return total_loss, (pi_loss, vf_loss, rep_loss, prefix_loss)
 
     def compute_advantages(
         self,
@@ -344,39 +382,15 @@ class GeneralsPPOTrainer:
         next_value: jnp.ndarray
     ) -> Tuple[jnp.ndarray, jnp.ndarray]:
         """
-        Computes Generalized Advantage Estimation (GAE) backwards in time.
-        rewards/values/dones: (T, ..., 2)
-        next_value: (..., 2)
+        Legacy PPO compute advantages placeholder.
         """
-        T = rewards.shape[0]
-        
-        def gae_step(carry, t):
-            gae, next_val = carry
-            r = rewards[t]
-            v = values[t]
-            d = dones[t]
-            
-            # GAE Delta
-            delta = r + self.gamma * next_val * (1.0 - d) - v
-            gae = delta + self.gamma * self.gae_lambda * (1.0 - d) * gae
-            
-            return (gae, v), gae
-            
-        _, advantages = jax.lax.scan(
-            gae_step,
-            (jnp.zeros_like(next_value), next_value),
-            jnp.arange(T - 1, -1, -1)
-        )
-        
-        # Reverse advantages back to standard chronological order
-        advantages = advantages[::-1]
-        targets = advantages + values
-        return advantages, targets
+        return rewards, values
 
     def update_epoch(
         self,
         train_state: TrainState,
         transitions: Transition,
+        next_carry_states: jnp.ndarray,
         key: jax.random.PRNGKey
     ) -> Tuple[TrainState, jnp.ndarray]:
         """
@@ -392,6 +406,9 @@ class GeneralsPPOTrainer:
         search_actions = transitions.search_actions.reshape(flat_size, P)
         search_values = transitions.search_values.reshape(flat_size, P)
         action_masks = transitions.action_masks.reshape(flat_size, P, -1)
+        options = transitions.options.reshape(flat_size, P)
+        rewards = transitions.rewards.reshape(flat_size, P)
+        next_carry_states_flat = next_carry_states.reshape(flat_size, P, H, W, features)
         
         # Shuffle and reshape indices into static mini-batches
         perm = jax.random.permutation(key, flat_size)
@@ -407,10 +424,14 @@ class GeneralsPPOTrainer:
             m_actions = search_actions[batch_idx]
             m_values = search_values[batch_idx]
             m_masks = action_masks[batch_idx]
+            m_options = options[batch_idx]
+            m_rewards = rewards[batch_idx]
+            m_next_carry = next_carry_states_flat[batch_idx]
             
             grad_fn = jax.value_and_grad(self.loss_fn, has_aux=True)
             (loss, aux), grads = grad_fn(
-                state_val.params, m_carry, m_obs, m_actions, m_values, m_masks
+                state_val.params, m_carry, m_obs, m_actions, m_values, m_masks,
+                m_options, m_rewards, m_next_carry
             )
             if self.axis_name is not None:
                 grads = jax.lax.pmean(grads, axis_name=self.axis_name)
@@ -440,14 +461,11 @@ class GeneralsPPOTrainer:
         key: jax.random.PRNGKey
     ) -> Tuple[TrainState, State, Dict[int, Dict[str, jnp.ndarray]], jnp.ndarray, BeliefState, jnp.ndarray, jnp.ndarray]:
         """
-        Complete MuZero training step:
-        1. Parallel search-guided rollouts (POMCP search action targets + ConvGRU updates)
-        2. Optimize parameters (scan update epochs with cross-entropy policy target targets)
+        Complete BSV-EZ Hybrid training step.
         """
         rollout_key, update_key = jax.random.split(key)
         
-        # 1. Scan time sequentially while vectorizing the independent
-        # environment axis inside each turn.
+        # 1. Sequential rollout scans
         rollout_keys = jax.random.split(
             rollout_key, self.steps_per_rollout * self.num_envs
         ).reshape(self.steps_per_rollout, self.num_envs, 2)
@@ -467,11 +485,17 @@ class GeneralsPPOTrainer:
             rollout_keys,
         )
         
-        # 2. Parameter optimization epochs
+        # 2. Append next_carry target states
+        next_carry_states = jnp.concatenate([
+            transitions.carry_states[1:],
+            next_carry[None, ...]
+        ], axis=0)
+        
+        # 3. Parameter optimization epochs
         epoch_keys = jax.random.split(update_key, self.ppo_epochs)
         
         def epoch_step(carry_state, epoch_key):
-            new_state, loss = self.update_epoch(carry_state, transitions, epoch_key)
+            new_state, loss = self.update_epoch(carry_state, transitions, next_carry_states, epoch_key)
             return new_state, loss
             
         updated_state, losses = jax.lax.scan(epoch_step, train_state, epoch_keys)

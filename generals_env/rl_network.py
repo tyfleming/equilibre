@@ -281,4 +281,56 @@ class GeneralsRecurrentPolicyValueNet(nn.Module):
         value = nn.relu(value)
         value = nn.Dense(1, dtype=self.compute_dtype, name="critic_dense")(value)
         
+        if self.is_initializing():
+            dummy_option = jnp.zeros(x.shape[:-3], dtype=jnp.int32)
+            _ = self.dynamics_model(next_state, dummy_option)
+            _ = self.project(next_state)
+            
         return next_state, (logits.astype(jnp.float32), value.astype(jnp.float32))
+
+    @nn.compact
+    def project(self, state: jnp.ndarray) -> jnp.ndarray:
+        """
+        Projects hidden state into lower dimensional representation for SimSiam.
+        """
+        pooled = jnp.mean(state, axis=(-3, -2))
+        x = nn.Dense(64, dtype=self.compute_dtype, name="proj_dense1")(pooled)
+        x = nn.gelu(x)
+        x = nn.Dense(32, dtype=self.compute_dtype, name="proj_dense2")(x)
+        return x
+
+    @nn.compact
+    def dynamics_model(self, state: jnp.ndarray, option_idx: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        """
+        Dynamics network predicting transition hidden states and reward prefix targets.
+        """
+        option_oh = jax.nn.one_hot(option_idx, 4)
+        option_spatial = jnp.broadcast_to(
+            option_oh[..., None, None, :],
+            (*state.shape[:-1], 4)
+        )
+        joint = jnp.concatenate([state, option_spatial], axis=-1)
+        
+        x = nn.Conv(
+            features=self.features,
+            kernel_size=(3, 3),
+            padding="SAME",
+            name="dyn_conv1",
+            dtype=self.compute_dtype
+        )(joint)
+        x = nn.gelu(x)
+        
+        next_state_pred = nn.Conv(
+            features=self.features,
+            kernel_size=(3, 3),
+            padding="SAME",
+            name="dyn_conv2",
+            dtype=self.compute_dtype
+        )(x)
+        
+        pooled = jnp.mean(next_state_pred, axis=(-3, -2))
+        reward_pred = nn.Dense(16, dtype=self.compute_dtype, name="dyn_reward_dense1")(pooled)
+        reward_pred = nn.gelu(reward_pred)
+        reward_pred = nn.Dense(1, dtype=self.compute_dtype, name="dyn_reward_dense2")(reward_pred)
+        
+        return next_state_pred, reward_pred.squeeze(-1)
