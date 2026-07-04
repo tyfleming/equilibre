@@ -1,0 +1,34 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual Environments
+.venv/
+venv/
+ENV/
+env/
+
+# IDEs and OS
+.DS_Store
+.idea/
+.vscode/
+
+# Pytest / Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local data & logs
+league_stats.json
+*.log
+
+# Heavy Media recordings (macOS formatting clips, etc.)
+*.mov
+*.mp4
+*.webm
+*.webp
+
+# RL model weights (large binaries, can be loaded separately or uploaded to GitHub releases)
+checkpoints/

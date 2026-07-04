@@ -1,0 +1,233 @@
+import argparse
+import time
+import os
+import jax
+import jax.numpy as jnp
+import flax
+import numpy as np
+from typing import Tuple
+from generals_env.rl_trainer import GeneralsPPOTrainer, TrainState, decode_flat_action
+from generals_env.league import LeagueManager
+from generals_env.env import State
+
+def save_params(params, path):
+    bytes_data = flax.serialization.to_bytes(params)
+    with open(path, "wb") as f:
+        f.write(bytes_data)
+
+def load_params(trainer, path, init_key):
+    # Get a dummy params structure to load into
+    dummy_obs = jnp.zeros((5, trainer.height, trainer.width))
+    params = trainer.net.init(init_key, dummy_obs)
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            bytes_data = f.read()
+        params = flax.serialization.from_bytes(params, bytes_data)
+    return params
+
+def run_evaluation_match(trainer, p0_params, p1_params, key) -> Tuple[int, int, int, int]:
+    """
+    Simulates a single evaluation match in JAX.
+    Returns: (winner, turns, p0_troops, p1_troops)
+    """
+    reset_key, game_key = jax.random.split(key)
+    state, obs = trainer.env.reset(reset_key)
+    
+    done = False
+    
+    # We run the step-by-step game loop using a simple loop
+    # (evaluation is fast on CPU/GPU for a single game)
+    for turn in range(500):
+        obs0 = obs[0]["observation"]
+        obs1 = obs[1]["observation"]
+        
+        mask0 = obs[0]["action_mask"]
+        mask1 = obs[1]["action_mask"]
+        
+        # Policy evaluations
+        logits0, _ = trainer.net.apply(p0_params, obs0)
+        logits1, _ = trainer.net.apply(p1_params, obs1)
+        
+        masked0 = jnp.where(mask0.reshape(-1), logits0, -1e9)
+        masked1 = jnp.where(mask1.reshape(-1), logits1, -1e9)
+        
+        act0_key, act1_key, game_key = jax.random.split(game_key, 3)
+        act0 = jax.random.categorical(act0_key, masked0)
+        act1 = jax.random.categorical(act1_key, masked1)
+        
+        env_actions = jnp.stack([
+            decode_flat_action(act0, trainer.height, trainer.width),
+            decode_flat_action(act1, trainer.height, trainer.width)
+        ], axis=0)
+        
+        state, obs, rewards, dones, info = trainer.env.step(state, env_actions)
+        
+        if dones.any():
+            break
+            
+    winner = int(state.winner)
+    turns = int(state.turn)
+    p0_troops = int(jnp.sum(state.grid_troops * (state.grid_owners == 0)))
+    p1_troops = int(jnp.sum(state.grid_troops * (state.grid_owners == 1)))
+    return winner, turns, p0_troops, p1_troops
+
+def main():
+    parser = argparse.ArgumentParser(description="AlphaStar-style League Trainer for Generals.io")
+    parser.add_argument("--height", type=int, default=8, help="Grid height")
+    parser.add_argument("--width", type=int, default=8, help="Grid width")
+    parser.add_argument("--steps", type=int, default=100, help="Total training steps")
+    parser.add_argument("--save_interval", type=int, default=20, help="Interval to save checkpoints")
+    parser.add_argument("--eval_interval", type=int, default=10, help="Interval to run evaluation duels")
+    
+    args = parser.parse_args()
+    
+    os.makedirs("checkpoints", exist_ok=True)
+    league = LeagueManager("league_stats.json")
+    
+    print("=" * 60)
+    print("STARTING ALPHASTAR LEAGUE TRAINING PIPELINE")
+    print("=" * 60)
+    print(f"Board size: {args.height}x{args.width}")
+    print(f"Active Agents: MainAgent, MainExploiter, LeagueExploiter")
+    print("-" * 60)
+
+    # Initialize trainers (MainAgent, MainExploiter, LeagueExploiter)
+    # Using small environment config for fast local steps
+    trainer = GeneralsPPOTrainer(
+        height=args.height,
+        width=args.width,
+        num_mountains=8,
+        num_cities=3,
+        num_envs=4,
+        steps_per_rollout=32,
+        batch_size=64
+    )
+    
+    # Initialize rng keys
+    rng_key = jax.random.PRNGKey(42)
+    init_key, env_key, loop_key = jax.random.split(rng_key, 3)
+    
+    # Initialize parameters for the three active agents
+    print("Initializing parameters...")
+    k0, k1, k2, init_key = jax.random.split(init_key, 4)
+    main_state = trainer.init_train_state(k0)
+    exploiter_state = trainer.init_train_state(k1)
+    league_state = trainer.init_train_state(k2)
+    
+    # Vectorized environments for active agents
+    vmap_reset = jax.vmap(trainer.env.reset)
+    reset_keys = jax.random.split(env_key, 4)
+    
+    main_env_states, main_env_obses = vmap_reset(reset_keys)
+    exp_env_states, exp_env_obses = vmap_reset(reset_keys)
+    lea_env_states, lea_env_obses = vmap_reset(reset_keys)
+    
+    jitted_train_step = jax.jit(trainer.train_step)
+    
+    # Define past checkpoints pool
+    checkpoint_pool = []
+    
+    print("Compiling training steps (first rollout compilation)...")
+    step_key, loop_key = jax.random.split(loop_key)
+    # Run once to compile
+    main_state, main_env_states, main_env_obses, _, _ = jitted_train_step(
+        main_state, main_env_states, main_env_obses, step_key
+    )
+    jax.block_until_ready((main_state, main_env_states, main_env_obses))
+    print("Compilation complete!")
+    print("-" * 60)
+
+    # Start loop
+    for step in range(1, args.steps + 1):
+        step_key, loop_key = jax.random.split(loop_key)
+        
+        # 1. MainAgent Step
+        main_state, main_env_states, main_env_obses, loss_m, rew_m = jitted_train_step(
+            main_state, main_env_states, main_env_obses, step_key
+        )
+        
+        # 2. MainExploiter Step
+        exploiter_state, exp_env_states, exp_env_obses, loss_e, rew_e = jitted_train_step(
+            exploiter_state, exp_env_states, exp_env_obses, step_key
+        )
+        
+        # 3. LeagueExploiter Step
+        league_state, lea_env_states, lea_env_obses, loss_l, rew_l = jitted_train_step(
+            league_state, lea_env_states, lea_env_obses, step_key
+        )
+        
+        jax.block_until_ready((main_state, exploiter_state, league_state))
+        
+        # Log training step stats for dashboard
+        league.log_training_step(step, loss_m, loss_e, loss_l, rew_m, rew_e, rew_l)
+        
+        if step % 5 == 0 or step == 1:
+            print(
+                f"Step {step:3d}/{args.steps} | "
+                f"Main Loss: {float(loss_m):6.3f} | "
+                f"Exp Loss: {float(loss_e):6.3f} | "
+                f"League Loss: {float(loss_l):6.3f}"
+            )
+            
+        # 4. Periodically run ELO evaluation duels
+        if step % args.eval_interval == 0:
+            print(f"\n--- Running League ELO Evaluation Duels (Step {step}) ---")
+            eval_key, loop_key = jax.random.split(loop_key)
+            
+            # Matchup: MainAgent vs MainExploiter
+            w, t, p0_t, p1_t = run_evaluation_match(
+                trainer, main_state.params, exploiter_state.params, eval_key
+            )
+            score0 = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
+            league.update_elos("MainAgent", "MainExploiter", score0)
+            league.log_match("MainAgent", "MainExploiter", w, t, p0_t, p1_t)
+            print(f"  MainAgent vs MainExploiter: Winner P{w} in {t} turns. ELOs: MainAgent={league.get_elo('MainAgent')}, MainExploiter={league.get_elo('MainExploiter')}")
+            
+            # Matchup: MainAgent vs LeagueExploiter
+            w, t, p0_t, p1_t = run_evaluation_match(
+                trainer, main_state.params, league_state.params, eval_key
+            )
+            score0 = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
+            league.update_elos("MainAgent", "LeagueExploiter", score0)
+            league.log_match("MainAgent", "LeagueExploiter", w, t, p0_t, p1_t)
+            print(f"  MainAgent vs LeagueExploiter: Winner P{w} in {t} turns. ELOs: MainAgent={league.get_elo('MainAgent')}, LeagueExploiter={league.get_elo('LeagueExploiter')}")
+            
+            # Matchup against past checkpoints (if any exist)
+            if checkpoint_pool:
+                # Select a random historical checkpoint
+                ckpt_name = checkpoint_pool[np.random.choice(len(checkpoint_pool))]
+                ckpt_path = f"checkpoints/{ckpt_name}.params"
+                ckpt_params = load_params(trainer, ckpt_path, eval_key)
+                
+                # Duel MainAgent vs past version
+                w, t, p0_t, p1_t = run_evaluation_match(
+                    trainer, main_state.params, ckpt_params, eval_key
+                )
+                score0 = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
+                league.update_elos("MainAgent", ckpt_name, score0)
+                league.log_match("MainAgent", ckpt_name, w, t, p0_t, p1_t)
+                print(f"  MainAgent vs {ckpt_name}: Winner P{w} in {t} turns. ELO: {ckpt_name}={league.get_elo(ckpt_name)}")
+            print("-" * 60)
+
+        # 5. Save Checkpoints & Add to Pool
+        if step % args.save_interval == 0:
+            ckpt_name = f"MainAgent_v{step}"
+            ckpt_path = f"checkpoints/{ckpt_name}.params"
+            save_params(main_state.params, ckpt_path)
+            
+            # Save ELO init standing in JSON
+            league.register_checkpoint(ckpt_name, elo_init=league.get_elo("MainAgent"))
+            checkpoint_pool.append(ckpt_name)
+            
+            # Save current active model params
+            save_params(main_state.params, "checkpoints/MainAgent.params")
+            save_params(exploiter_state.params, "checkpoints/MainExploiter.params")
+            save_params(league_state.params, "checkpoints/LeagueExploiter.params")
+            print(f"Saved active agent checkpoints and registered '{ckpt_name}'.")
+
+    # Save final parameters
+    save_params(main_state.params, "checkpoints/MainAgent.params")
+    print("\nAlphaStar League Training Completed successfully!")
+
+if __name__ == "__main__":
+    main()

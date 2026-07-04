@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Generals.io RL League Dashboard</title>
+    <!-- Google Fonts Inter -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <!-- Chart.js CDN -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <header class="app-header">
+        <div class="logo-container">
+            <div class="logo-glow"></div>
+            <h1>GENERALS.IO <span>LEAGUE BOARD</span></h1>
+        </div>
+        <div class="status-indicator">
+            <span class="pulse-dot"></span>
+            <span class="status-text">LIVE LEAGUE PIPELINE</span>
+        </div>
+    </header>
+
+    <main class="dashboard-grid">
+        <!-- ELO Leaderboard Card -->
+        <section class="card leaderboard-card">
+            <h2>🏆 ELO LEADERBOARD</h2>
+            <div class="table-container">
+                <table id="leaderboard-table">
+                    <thead>
+                        <tr>
+                            <th>RANK</th>
+                            <th>AGENT NAME</th>
+                            <th class="text-right">ELO RATING</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <!-- Injected by JavaScript -->
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <!-- Main Charts Area -->
+        <div class="charts-area">
+            <div class="charts-grid">
+                <!-- ELO Chart -->
+                <div class="card chart-card">
+                    <h3>📈 ELO EVOLUTION</h3>
+                    <div class="chart-container">
+                        <canvas id="elo-chart"></canvas>
+                    </div>
+                </div>
+
+                <!-- Main Loss Chart -->
+                <div class="card chart-card">
+                    <h3>📉 MAIN AGENT LOSS</h3>
+                    <div class="chart-container">
+                        <canvas id="main-loss-chart"></canvas>
+                    </div>
+                </div>
+
+                <!-- Exploiter Loss Chart -->
+                <div class="card chart-card">
+                    <h3>📉 EXPLOITER LOSSES</h3>
+                    <div class="chart-container">
+                        <canvas id="exploiters-loss-chart"></canvas>
+                    </div>
+                </div>
+
+                <!-- Reward Chart -->
+                <div class="card chart-card">
+                    <h3>📊 AVERAGE STEP REWARD</h3>
+                    <div class="chart-container">
+                        <canvas id="reward-chart"></canvas>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Recent Matches Log Card -->
+        <section class="card matches-card full-width">
+            <h2>⚔️ RECENT LEAGUE DUELS</h2>
+            <div class="table-container">
+                <table id="matches-table">
+                    <thead>
+                        <tr>
+                            <th>MATCHUP</th>
+                            <th>WINNER</th>
+                            <th>TURNS</th>
+                            <th class="text-right">FINAL TROOPS</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <!-- Injected by JavaScript -->
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+
+    <script src="app.js"></script>
+</body>
+</html>
