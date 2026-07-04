@@ -119,6 +119,14 @@ def main():
     parser.add_argument("--retire_min_games", type=int, default=8, help="Evaluated games required before strength retirement")
     parser.add_argument("--max_exploiter_steps", type=int, default=500, help="Force exploiter retirement after this many steps (0 disables)")
     parser.add_argument("--historical_eval_count", type=int, default=4, help="Historical policies sampled per evaluation (-1 means all)")
+    parser.add_argument(
+        "--league_agent_mode", choices=("sequential", "vectorized"),
+        default="sequential",
+        help=(
+            "Execute the three learners sequentially to reduce peak HBM, or "
+            "vectorize them for higher-memory accelerators"
+        ),
+    )
     
     args = parser.parse_args()
     
@@ -234,9 +242,25 @@ def main():
         enemy_troop_estimate=jnp.stack([single_beliefs.enemy_troop_estimate] * 3, axis=0)
     )
 
-    # Vectorize the complete MuZero update across all three league agents.
+    def train_population(
+        states, env_states, env_obses, carry_states, beliefs, keys,
+        opponent_params,
+    ):
+        inputs = (
+            states, env_states, env_obses, carry_states, beliefs, keys,
+            opponent_params,
+        )
+        if args.league_agent_mode == "vectorized":
+            return jax.vmap(trainer.train_step)(*inputs)
+        # Each learner still vectorizes environments, simulations, actions and
+        # chance branches. Serializing only the three population members cuts
+        # their live rollout/search activation memory by roughly three.
+        return jax.lax.map(
+            lambda learner_inputs: trainer.train_step(*learner_inputs), inputs
+        )
+
     population_train_step = jax.jit(
-        jax.vmap(trainer.train_step), donate_argnums=(0, 1, 2, 3, 4)
+        train_population, donate_argnums=(0, 1, 2, 3, 4)
     )
     
     # Define past checkpoints pool
