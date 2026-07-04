@@ -25,50 +25,72 @@ def load_params(trainer, path, init_key):
         params = flax.serialization.from_bytes(params, bytes_data)
     return params
 
+from functools import partial
+
+@partial(jax.jit, static_argnums=(0, 1))
+def _jitted_match(env, net, p0_params, p1_params, key):
+    reset_key, loop_key = jax.random.split(key)
+    state, obs = env.reset(reset_key)
+    
+    def step_fn(carry, _):
+        state, obs, key = carry
+        
+        obs0 = obs[0]["observation"]
+        obs1 = obs[1]["observation"]
+        mask0 = obs[0]["action_mask"]
+        mask1 = obs[1]["action_mask"]
+        
+        logits0, _ = net.apply(p0_params, obs0)
+        logits1, _ = net.apply(p1_params, obs1)
+        
+        masked0 = jnp.where(mask0.reshape(-1), logits0, -1e9)
+        masked1 = jnp.where(mask1.reshape(-1), logits1, -1e9)
+        
+        k0, k1, next_key = jax.random.split(key, 3)
+        act0 = jax.random.categorical(k0, masked0)
+        act1 = jax.random.categorical(k1, masked1)
+        
+        env_actions = jnp.stack([
+            decode_flat_action(act0, env.height, env.width),
+            decode_flat_action(act1, env.height, env.width)
+        ], axis=0)
+        
+        state_next, obs_next, _, dones_next, _ = env.step(state, env_actions)
+        
+        # If the game was already done, retain the terminal state and obs
+        is_done = state.dones.any()
+        state_next = jax.tree_util.tree_map(
+            lambda x, y: jnp.where(is_done, x, y),
+            state,
+            state_next
+        )
+        obs_next = jax.tree_util.tree_map(
+            lambda x, y: jnp.where(is_done, x, y),
+            obs,
+            obs_next
+        )
+        
+        return (state_next, obs_next, next_key), None
+
+    (final_state, _, _), _ = jax.lax.scan(
+        step_fn,
+        (state, obs, loop_key),
+        None,
+        length=500
+    )
+    return final_state
+
 def run_evaluation_match(trainer, p0_params, p1_params, key) -> Tuple[int, int, int, int]:
     """
     Simulates a single evaluation match in JAX.
     Returns: (winner, turns, p0_troops, p1_troops)
     """
-    reset_key, game_key = jax.random.split(key)
-    state, obs = trainer.env.reset(reset_key)
+    final_state = _jitted_match(trainer.env, trainer.net, p0_params, p1_params, key)
     
-    done = False
-    
-    # We run the step-by-step game loop using a simple loop
-    # (evaluation is fast on CPU/GPU for a single game)
-    for turn in range(500):
-        obs0 = obs[0]["observation"]
-        obs1 = obs[1]["observation"]
-        
-        mask0 = obs[0]["action_mask"]
-        mask1 = obs[1]["action_mask"]
-        
-        # Policy evaluations
-        logits0, _ = trainer.net.apply(p0_params, obs0)
-        logits1, _ = trainer.net.apply(p1_params, obs1)
-        
-        masked0 = jnp.where(mask0.reshape(-1), logits0, -1e9)
-        masked1 = jnp.where(mask1.reshape(-1), logits1, -1e9)
-        
-        act0_key, act1_key, game_key = jax.random.split(game_key, 3)
-        act0 = jax.random.categorical(act0_key, masked0)
-        act1 = jax.random.categorical(act1_key, masked1)
-        
-        env_actions = jnp.stack([
-            decode_flat_action(act0, trainer.height, trainer.width),
-            decode_flat_action(act1, trainer.height, trainer.width)
-        ], axis=0)
-        
-        state, obs, rewards, dones, info = trainer.env.step(state, env_actions)
-        
-        if dones.any():
-            break
-            
-    winner = int(state.winner)
-    turns = int(state.turn)
-    p0_troops = int(jnp.sum(state.grid_troops * (state.grid_owners == 0)))
-    p1_troops = int(jnp.sum(state.grid_troops * (state.grid_owners == 1)))
+    winner = int(final_state.winner)
+    turns = int(final_state.turn)
+    p0_troops = int(jnp.sum(final_state.grid_troops * (final_state.grid_owners == 0)))
+    p1_troops = int(jnp.sum(final_state.grid_troops * (final_state.grid_owners == 1)))
     return winner, turns, p0_troops, p1_troops
 
 def main():
