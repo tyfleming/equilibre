@@ -206,7 +206,7 @@ def main():
                 trainer, main_state.params, exploiter_state.params, eval_key
             )
             score0 = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
-            league.update_elos("MainAgent", "MainExploiter", score0)
+            league.update_elos("MainAgent", "MainExploiter", score0, step=step)
             league.log_match("MainAgent", "MainExploiter", w, t, p0_t, p1_t)
             print(f"  MainAgent vs MainExploiter: Winner P{w} in {t} turns. ELOs: MainAgent={league.get_elo('MainAgent')}, MainExploiter={league.get_elo('MainExploiter')}")
             
@@ -215,7 +215,7 @@ def main():
                 trainer, main_state.params, league_state.params, eval_key
             )
             score0 = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
-            league.update_elos("MainAgent", "LeagueExploiter", score0)
+            league.update_elos("MainAgent", "LeagueExploiter", score0, step=step)
             league.log_match("MainAgent", "LeagueExploiter", w, t, p0_t, p1_t)
             print(f"  MainAgent vs LeagueExploiter: Winner P{w} in {t} turns. ELOs: MainAgent={league.get_elo('MainAgent')}, LeagueExploiter={league.get_elo('LeagueExploiter')}")
             
@@ -231,7 +231,7 @@ def main():
                     trainer, main_state.params, ckpt_params, eval_key
                 )
                 score0 = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
-                league.update_elos("MainAgent", ckpt_name, score0)
+                league.update_elos("MainAgent", ckpt_name, score0, step=step)
                 league.log_match("MainAgent", ckpt_name, w, t, p0_t, p1_t)
                 print(f"  MainAgent vs {ckpt_name}: Winner P{w} in {t} turns. ELO: {ckpt_name}={league.get_elo(ckpt_name)}")
             print("-" * 60)

@@ -11,7 +11,16 @@ class LeagueManager:
                 "MainExploiter": 1000.0,
                 "LeagueExploiter": 1000.0
             },
-            "history": [], # List of ELO snapshots
+            "history": [
+                {
+                    "step": 0,
+                    "elos": {
+                        "MainAgent": 1000.0,
+                        "MainExploiter": 1000.0,
+                        "LeagueExploiter": 1000.0
+                    }
+                }
+            ],
             "matches": []   # List of match logs
         }
         self.load_stats()
@@ -43,7 +52,7 @@ class LeagueManager:
             self.stats["elos"][checkpoint_name] = elo_init
             self.save_stats()
 
-    def update_elos(self, p0_name: str, p1_name: str, score0: float, K: float = 32.0):
+    def update_elos(self, p0_name: str, p1_name: str, score0: float, step: int = 0, K: float = 32.0):
         """
         score0: 1.0 if Player 0 wins, 0.5 for draw, 0.0 if Player 1 wins.
         """
@@ -66,9 +75,9 @@ class LeagueManager:
         self.stats["elos"][p0_name] = round(r0_new, 1)
         self.stats["elos"][p1_name] = round(r1_new, 1)
         
-        # Record history snapshot
+        # Record history snapshot with the actual training step
         self.stats["history"].append({
-            "step": len(self.stats["history"]) + 1,
+            "step": step,
             "elos": {name: val for name, val in self.stats["elos"].items()}
         })
         self.save_stats()
