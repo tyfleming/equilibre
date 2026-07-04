@@ -1,7 +1,7 @@
 import jax
 import jax.numpy as jnp
 import flax.linen as nn
-from typing import Tuple
+from typing import Any, Tuple
 
 class SpatialAttention(nn.Module):
     """
@@ -10,22 +10,24 @@ class SpatialAttention(nn.Module):
     """
     num_heads: int = 4
     qkv_features: int = 64
+    compute_dtype: Any = jnp.float32
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
-        # x shape: (H*W, C)
-        H_W, C = x.shape
+        # x shape: (..., H*W, C). Keeping leading batch dimensions lets XLA
+        # lower the whole rollout/minibatch to batched accelerator kernels.
+        H_W, C = x.shape[-2:]
         
         # Linear projections
-        q = nn.Dense(self.qkv_features, name="q")(x)
-        k = nn.Dense(self.qkv_features, name="k")(x)
-        v = nn.Dense(C, name="v")(x)
+        q = nn.Dense(self.qkv_features, dtype=self.compute_dtype, name="q")(x)
+        k = nn.Dense(self.qkv_features, dtype=self.compute_dtype, name="k")(x)
+        v = nn.Dense(C, dtype=self.compute_dtype, name="v")(x)
         
         # Split heads: (H*W, num_heads, head_dim)
         head_dim = self.qkv_features // self.num_heads
-        q = q.reshape(H_W, self.num_heads, head_dim).swapaxes(0, 1) # (num_heads, H*W, head_dim)
-        k = k.reshape(H_W, self.num_heads, head_dim).swapaxes(0, 1) # (num_heads, H*W, head_dim)
-        v = v.reshape(H_W, self.num_heads, C // self.num_heads).swapaxes(0, 1) # (num_heads, H*W, v_dim)
+        q = q.reshape(*q.shape[:-1], self.num_heads, head_dim).swapaxes(-3, -2)
+        k = k.reshape(*k.shape[:-1], self.num_heads, head_dim).swapaxes(-3, -2)
+        v = v.reshape(*v.shape[:-1], self.num_heads, C // self.num_heads).swapaxes(-3, -2)
         
         # Scaled dot-product attention
         attn_weights = jnp.matmul(q, k.swapaxes(-2, -1)) / jnp.sqrt(head_dim) # (num_heads, H*W, H*W)
@@ -33,58 +35,250 @@ class SpatialAttention(nn.Module):
         
         # Apply attention to values
         out = jnp.matmul(attn_weights, v) # (num_heads, H*W, v_dim)
-        out = out.swapaxes(0, 1).reshape(H_W, C) # (H*W, C)
+        out = out.swapaxes(-3, -2).reshape(*x.shape[:-2], H_W, C)
         
         # Projection and residual
-        out = nn.Dense(C, name="out")(out)
+        out = nn.Dense(C, dtype=self.compute_dtype, name="out")(out)
         return x + out
+
+
+class DilatedResidualBlock(nn.Module):
+    """Accelerator-friendly local message passing on the board grid."""
+    features: int
+    dilation: int = 1
+    separable: bool = False
+    compute_dtype: Any = jnp.float32
+
+    @nn.compact
+    def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
+        residual = x
+        x = nn.LayerNorm(dtype=self.compute_dtype)(x)
+        if self.separable:
+            x = nn.Conv(
+                features=self.features,
+                kernel_size=(3, 3),
+                padding="SAME",
+                kernel_dilation=(self.dilation, self.dilation),
+                feature_group_count=self.features,
+                use_bias=False,
+                dtype=self.compute_dtype,
+            )(x)
+            x = nn.Conv(
+                features=self.features,
+                kernel_size=(1, 1),
+                use_bias=False,
+                dtype=self.compute_dtype,
+            )(x)
+        else:
+            # One dense convolution generally fuses better than depthwise plus
+            # pointwise kernels, especially for these small board dimensions.
+            x = nn.Conv(
+                features=self.features,
+                kernel_size=(3, 3),
+                padding="SAME",
+                kernel_dilation=(self.dilation, self.dilation),
+                use_bias=False,
+                dtype=self.compute_dtype,
+            )(x)
+        x = nn.gelu(x)
+        return residual + x
 
 class GeneralsPolicyValueNet(nn.Module):
     height: int
     width: int
-    features: int = 64
+    features: int = 48
+    attention: str = "axial"
+    trunk: str = "residual"
+    compute_dtype: Any = jnp.float32
 
     @nn.compact
     def __call__(self, obs: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
         """
-        obs shape: (5, H, W)
+        obs shape: (..., 5, H, W)
         Returns:
             logits: (H * W * 4 * 2,) policy action logits
             value: (1,) scalar state value estimate
         """
         # Transpose observation to channels-last: (H, W, 5)
-        x = obs.transpose((1, 2, 0))
+        x = jnp.moveaxis(obs, -3, -1)
         
-        # 1. CNN Feature Extractor
-        x = nn.Conv(features=self.features, kernel_size=(3, 3), padding="SAME")(x)
-        x = nn.relu(x)
-        x = nn.LayerNorm()(x)
+        # 1. CNN feature extractor. Dilations 1/2/4 spread information up to
+        # 15 cells in each dimension with linear grid cost.
+        if self.trunk in ("residual", "separable"):
+            x = nn.Conv(
+                features=self.features,
+                kernel_size=(3, 3),
+                padding="SAME",
+                name="input_conv",
+                dtype=self.compute_dtype,
+            )(x)
+            x = nn.gelu(x)
+            for dilation in (1, 2, 4):
+                x = DilatedResidualBlock(
+                    features=self.features,
+                    dilation=dilation,
+                    separable=self.trunk == "separable",
+                    compute_dtype=self.compute_dtype,
+                    name=f"residual_d{dilation}",
+                )(x)
+        elif self.trunk == "legacy":
+            # Original parameter layout for loading existing checkpoints.
+            for _ in range(3):
+                x = nn.Conv(
+                    features=self.features,
+                    kernel_size=(3, 3),
+                    padding="SAME",
+                    dtype=self.compute_dtype,
+                )(x)
+                x = nn.relu(x)
+                x = nn.LayerNorm(dtype=self.compute_dtype)(x)
+        else:
+            raise ValueError(f"Unknown convolution trunk: {self.trunk}")
         
-        x = nn.Conv(features=self.features, kernel_size=(3, 3), padding="SAME")(x)
-        x = nn.relu(x)
-        x = nn.LayerNorm()(x)
-        
-        x = nn.Conv(features=self.features, kernel_size=(3, 3), padding="SAME")(x)
-        x = nn.relu(x)
-        x = nn.LayerNorm()(x)
-        
-        # 2. Spatial Attention Layer
-        # Flatten spatial dimensions for attention block: (H*W, features)
-        x_flat = x.reshape(-1, self.features)
-        x_attn = SpatialAttention(num_heads=4, qkv_features=self.features)(x_flat)
-        x_attn = nn.LayerNorm()(x_attn)
-        x = x_attn.reshape(self.height, self.width, self.features)
+        # 2. Spatial mixer. Axial attention reduces attention memory/compute
+        # from O((H*W)^2) to O(H*W*(H+W)) while preserving global reach.
+        batch_shape = x.shape[:-3]
+        if self.attention == "global":
+            tokens = x.reshape(*batch_shape, self.height * self.width, self.features)
+            # Keep legacy module names so existing global-attention checkpoints
+            # remain loadable with --attention global.
+            tokens = SpatialAttention(
+                num_heads=4,
+                qkv_features=self.features,
+                compute_dtype=self.compute_dtype,
+            )(tokens)
+            x = tokens.reshape(*batch_shape, self.height, self.width, self.features)
+        elif self.attention == "axial":
+            x = SpatialAttention(
+                num_heads=4,
+                qkv_features=self.features,
+                compute_dtype=self.compute_dtype,
+                name="row_attention",
+            )(x)
+            x = x.swapaxes(-3, -2)
+            x = SpatialAttention(
+                num_heads=4,
+                qkv_features=self.features,
+                compute_dtype=self.compute_dtype,
+                name="column_attention",
+            )(x)
+            x = x.swapaxes(-3, -2)
+        elif self.attention != "none":
+            raise ValueError(f"Unknown attention mode: {self.attention}")
+        x = nn.LayerNorm(dtype=self.compute_dtype)(x)
         
         # 3. Actor Head (predicts H * W * 4 * 2 actions)
         # Outputs 8 channels representing (4 directions x 2 split choices) at each cell
-        actor_conv = nn.Conv(features=8, kernel_size=(1, 1), name="actor_conv")(x) # (H, W, 8)
-        logits = actor_conv.reshape(-1) # (H * W * 8,) which is (H * W * 4 * 2,)
+        actor_conv = nn.Conv(
+            features=8,
+            kernel_size=(1, 1),
+            dtype=self.compute_dtype,
+            name="actor_conv",
+        )(x)
+        logits = actor_conv.reshape(*batch_shape, self.height * self.width * 8)
         
         # 4. Critic Head (predicts scalar value)
         # Global average pooling of attention features
-        pooled = jnp.mean(x_attn, axis=0) # (features,)
-        value = nn.Dense(32)(pooled)
+        pooled = jnp.mean(x, axis=(-3, -2))
+        value = nn.Dense(32, dtype=self.compute_dtype)(pooled)
         value = nn.relu(value)
-        value = nn.Dense(1, name="critic_dense")(value) # (1,)
+        value = nn.Dense(1, dtype=self.compute_dtype, name="critic_dense")(value)
         
-        return logits, value
+        # PPO ratios, value targets and entropy remain float32 for stability.
+        return logits.astype(jnp.float32), value.astype(jnp.float32)
+
+
+class GeneralsRecurrentPolicyValueNet(nn.Module):
+    height: int
+    width: int
+    features: int = 48
+    compute_dtype: Any = jnp.float32
+
+    @nn.compact
+    def __call__(self, carry_state: jnp.ndarray, obs: jnp.ndarray) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray]]:
+        """
+        carry_state shape: (..., H, W, features) (recurrent GRU state)
+        obs shape: (..., 5, H, W)
+        Returns:
+            new_carry_state: (..., H, W, features)
+            logits: (H * W * 8,) policy action logits
+            value: (1,) scalar state value estimate
+        """
+        # Feature extraction
+        x = jnp.moveaxis(obs, -3, -1)  # transpose to channels-last: (H, W, 5)
+        x = nn.Conv(
+            features=self.features,
+            kernel_size=(3, 3),
+            padding="SAME",
+            name="input_conv",
+            dtype=self.compute_dtype
+        )(x)
+        x = nn.gelu(x)
+        
+        # ConvGRU Cell
+        # Update gate
+        update_gate = nn.Conv(
+            features=self.features,
+            kernel_size=(3, 3),
+            padding="SAME",
+            name="update_gate",
+            dtype=self.compute_dtype
+        )(jnp.concatenate([x, carry_state], axis=-1))
+        update_gate = nn.sigmoid(update_gate)
+        
+        # Reset gate
+        reset_gate = nn.Conv(
+            features=self.features,
+            kernel_size=(3, 3),
+            padding="SAME",
+            name="reset_gate",
+            dtype=self.compute_dtype
+        )(jnp.concatenate([x, carry_state], axis=-1))
+        reset_gate = nn.sigmoid(reset_gate)
+        
+        # Candidate memory
+        candidate = nn.Conv(
+            features=self.features,
+            kernel_size=(3, 3),
+            padding="SAME",
+            name="candidate_conv",
+            dtype=self.compute_dtype
+        )(jnp.concatenate([x, reset_gate * carry_state], axis=-1))
+        candidate = nn.tanh(candidate)
+        
+        # Next state
+        next_state = (1.0 - update_gate) * carry_state + update_gate * candidate
+        
+        # Axial spatial attention on recurrent state
+        attn = SpatialAttention(
+            num_heads=4,
+            qkv_features=self.features,
+            compute_dtype=self.compute_dtype,
+            name="row_attention",
+        )(next_state)
+        attn = attn.swapaxes(-3, -2)
+        attn = SpatialAttention(
+            num_heads=4,
+            qkv_features=self.features,
+            compute_dtype=self.compute_dtype,
+            name="column_attention",
+        )(attn)
+        attn = attn.swapaxes(-3, -2)
+        attn = nn.LayerNorm(dtype=self.compute_dtype)(attn)
+        
+        # Actor Head
+        actor_conv = nn.Conv(
+            features=8,
+            kernel_size=(1, 1),
+            dtype=self.compute_dtype,
+            name="actor_conv",
+        )(attn)
+        logits = actor_conv.reshape(*x.shape[:-3], self.height * self.width * 8)
+        
+        # Critic Head
+        pooled = jnp.mean(attn, axis=(-3, -2))
+        value = nn.Dense(32, dtype=self.compute_dtype)(pooled)
+        value = nn.relu(value)
+        value = nn.Dense(1, dtype=self.compute_dtype, name="critic_dense")(value)
+        
+        return next_state, (logits.astype(jnp.float32), value.astype(jnp.float32))

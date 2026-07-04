@@ -35,6 +35,31 @@ Launch the parallel population training loop. It will run rollouts, duels, and p
 PYTHONPATH=. uv run python train_league.py --steps 5000 --height 18 --width 18 --num_envs 16
 ```
 
+For one policy trained across all local GPU/TPU devices, use `train_rl.py`.
+`--num_envs` is the global environment count and must divide evenly across
+devices; gradients are averaged across replicas before every optimizer update:
+
+```bash
+PYTHONPATH=. uv run python train_rl.py --devices 0 --num_envs 128 --batch_size 512
+```
+
+Use `--devices 1` for a single accelerator. Larger environment and minibatch
+counts generally improve accelerator occupancy, subject to device memory.
+The default axial attention has global board reach at substantially lower cost
+than full spatial attention. Use `--attention global` for the original mixer or
+`--attention none` for maximum throughput and convolution-only policies.
+The default convolution trunk uses fused dilated residual blocks. The optional
+`--trunk separable` mode reduces FLOPs but should be benchmarked on the target
+accelerator because small depthwise kernels can have higher launch overhead.
+Set both shaping coefficients to zero to compile reward-potential calculations
+out of the rollout when maximum simulator throughput is more important than
+shaped rewards. League training vectorizes its three active policies together.
+On TPU and GPUs with efficient BF16 support, `--precision bfloat16` runs the
+network in reduced precision while retaining float32 PPO ratios, values, and
+entropy calculations.
+For older checkpoints, use their original width with
+`--trunk legacy --features 64 --attention global`.
+
 ---
 
 ## 4. Exposing the Live Web Dashboard

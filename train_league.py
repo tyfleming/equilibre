@@ -77,6 +77,31 @@ def _jitted_match(env, net, p0_params, p1_params, key):
     )
     return final_state
 
+
+@partial(jax.jit, static_argnums=(0, 1))
+def _jitted_matches(env, net, p0_params, p1_params, keys):
+    """Evaluate a batch of independent matchups in one accelerator call."""
+    return jax.vmap(
+        lambda p0, p1, key: _jitted_match(env, net, p0, p1, key)
+    )(p0_params, p1_params, keys)
+
+
+def run_evaluation_matches(trainer, p0_params, p1_params, keys):
+    final_states = _jitted_matches(
+        trainer.env, trainer.net, p0_params, p1_params, keys
+    )
+    winners = np.asarray(final_states.winner)
+    turns = np.asarray(final_states.turn)
+    p0_troops = np.asarray(jnp.sum(
+        final_states.grid_troops * (final_states.grid_owners == 0),
+        axis=(-2, -1),
+    ))
+    p1_troops = np.asarray(jnp.sum(
+        final_states.grid_troops * (final_states.grid_owners == 1),
+        axis=(-2, -1),
+    ))
+    return list(zip(winners, turns, p0_troops, p1_troops))
+
 def run_evaluation_match(trainer, p0_params, p1_params, key) -> Tuple[int, int, int, int]:
     """
     Simulates a single evaluation match in JAX.
@@ -104,6 +129,12 @@ def main():
     parser.add_argument("--cities", type=int, default=12, help="Number of neutral cities")
     parser.add_argument("--reward_shaping_coef", type=float, default=1e-5, help="Weight for defensive reward shaping")
     parser.add_argument("--offensive_shaping_coef", type=float, default=5e-5, help="Weight for offensive reward shaping")
+    parser.add_argument("--log_interval", type=int, default=5, help="Steps between host metric writes")
+    parser.add_argument("--attention", choices=("axial", "global", "none"), default="axial", help="Policy spatial mixer")
+    parser.add_argument("--trunk", choices=("residual", "separable", "legacy"), default="residual", help="Convolutional policy trunk")
+    parser.add_argument("--features", type=int, default=48, help="Policy trunk channel count")
+    parser.add_argument("--ppo_epochs", type=int, default=3, help="Optimization passes over each rollout")
+    parser.add_argument("--precision", choices=("float32", "bfloat16"), default="float32", help="Neural-network compute precision")
     
     args = parser.parse_args()
     
@@ -127,7 +158,12 @@ def main():
         steps_per_rollout=args.steps_per_rollout,
         batch_size=args.batch_size,
         reward_shaping_coef=args.reward_shaping_coef,
-        offensive_shaping_coef=args.offensive_shaping_coef
+        offensive_shaping_coef=args.offensive_shaping_coef,
+        attention=args.attention,
+        trunk=args.trunk,
+        features=args.features,
+        ppo_epochs=args.ppo_epochs,
+        precision=args.precision,
     )
     
     # Initialize rng keys
@@ -149,46 +185,61 @@ def main():
     exp_env_states, exp_env_obses = vmap_reset(reset_keys)
     lea_env_states, lea_env_obses = vmap_reset(reset_keys)
     
-    jitted_train_step = jax.jit(trainer.train_step)
+    stack_tree = lambda *trees: jax.tree_util.tree_map(
+        lambda *xs: jnp.stack(xs), *trees
+    )
+    tree_index = lambda tree, index: jax.tree_util.tree_map(
+        lambda x: x[index], tree
+    )
+    population_state = stack_tree(main_state, exploiter_state, league_state)
+    population_env_states = stack_tree(
+        main_env_states, exp_env_states, lea_env_states
+    )
+    population_env_obses = stack_tree(
+        main_env_obses, exp_env_obses, lea_env_obses
+    )
+    # Vectorize the complete PPO update across all three league agents. This
+    # gives convolutions an additional population batch axis and uses one host
+    # dispatch instead of three sequential accelerator calls.
+    population_train_step = jax.jit(
+        jax.vmap(trainer.train_step), donate_argnums=(0, 1, 2)
+    )
     
     # Define past checkpoints pool
     checkpoint_pool = []
     
     print("Compiling training steps (first rollout compilation)...")
     step_key, loop_key = jax.random.split(loop_key)
+    population_keys = jax.random.split(step_key, 3)
     # Run once to compile
-    main_state, main_env_states, main_env_obses, _, _ = jitted_train_step(
-        main_state, main_env_states, main_env_obses, step_key
+    population_state, population_env_states, population_env_obses, _, _ = population_train_step(
+        population_state,
+        population_env_states,
+        population_env_obses,
+        population_keys,
     )
-    jax.block_until_ready((main_state, main_env_states, main_env_obses))
+    jax.block_until_ready(population_state)
     print("Compilation complete!")
     print("-" * 60)
 
     # Start loop
     for step in range(1, args.steps + 1):
         step_key, loop_key = jax.random.split(loop_key)
-        
-        # 1. MainAgent Step
-        main_state, main_env_states, main_env_obses, loss_m, rew_m = jitted_train_step(
-            main_state, main_env_states, main_env_obses, step_key
+        population_keys = jax.random.split(step_key, 3)
+        population_state, population_env_states, population_env_obses, losses, rewards = population_train_step(
+            population_state,
+            population_env_states,
+            population_env_obses,
+            population_keys,
         )
-        
-        # 2. MainExploiter Step
-        exploiter_state, exp_env_states, exp_env_obses, loss_e, rew_e = jitted_train_step(
-            exploiter_state, exp_env_states, exp_env_obses, step_key
-        )
-        
-        # 3. LeagueExploiter Step
-        league_state, lea_env_states, lea_env_obses, loss_l, rew_l = jitted_train_step(
-            league_state, lea_env_states, lea_env_obses, step_key
-        )
-        
-        jax.block_until_ready((main_state, exploiter_state, league_state))
-        
-        # Log training step stats for dashboard
-        league.log_training_step(step, loss_m, loss_e, loss_l, rew_m, rew_e, rew_l)
-        
-        if step % 5 == 0 or step == 1:
+        loss_m, loss_e, loss_l = losses
+        rew_m, rew_e, rew_l = rewards
+
+        # Converting metrics to Python synchronizes the accelerator. Keep that
+        # and the JSON write off the hot path between logging intervals.
+        if step == 1 or step % args.log_interval == 0:
+            jax.block_until_ready((loss_m, loss_e, loss_l, rew_m, rew_e, rew_l))
+            league.log_training_step(step, loss_m, loss_e, loss_l, rew_m, rew_e, rew_l)
             print(
                 f"Step {step:3d}/{args.steps} | "
                 f"Main Loss: {float(loss_m):6.3f} | "
@@ -198,46 +249,55 @@ def main():
             
         # 4. Periodically run ELO evaluation duels
         if step % args.eval_interval == 0:
+            main_state = tree_index(population_state, 0)
+            exploiter_state = tree_index(population_state, 1)
+            league_state = tree_index(population_state, 2)
             print(f"\n--- Running League ELO Evaluation Duels (Step {step}) ---")
             eval_key, loop_key = jax.random.split(loop_key)
-            
-            # Matchup: MainAgent vs MainExploiter
-            w, t, p0_t, p1_t = run_evaluation_match(
-                trainer, main_state.params, exploiter_state.params, eval_key
-            )
-            score0 = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
-            league.update_elos("MainAgent", "MainExploiter", score0, step=step)
-            league.log_match("MainAgent", "MainExploiter", w, t, p0_t, p1_t)
-            print(f"  MainAgent vs MainExploiter: Winner P{w} in {t} turns. ELOs: MainAgent={league.get_elo('MainAgent')}, MainExploiter={league.get_elo('MainExploiter')}")
-            
-            # Matchup: MainAgent vs LeagueExploiter
-            w, t, p0_t, p1_t = run_evaluation_match(
-                trainer, main_state.params, league_state.params, eval_key
-            )
-            score0 = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
-            league.update_elos("MainAgent", "LeagueExploiter", score0, step=step)
-            league.log_match("MainAgent", "LeagueExploiter", w, t, p0_t, p1_t)
-            print(f"  MainAgent vs LeagueExploiter: Winner P{w} in {t} turns. ELOs: MainAgent={league.get_elo('MainAgent')}, LeagueExploiter={league.get_elo('LeagueExploiter')}")
-            
-            # Matchup against past checkpoints (if any exist)
+
+            opponent_names = ["MainExploiter", "LeagueExploiter"]
+            opponent_params = [exploiter_state.params, league_state.params]
             if checkpoint_pool:
-                # Select a random historical checkpoint
                 ckpt_name = checkpoint_pool[np.random.choice(len(checkpoint_pool))]
                 ckpt_path = f"checkpoints/{ckpt_name}.params"
                 ckpt_params = load_params(main_state.params, ckpt_path)
-                
-                # Duel MainAgent vs past version
-                w, t, p0_t, p1_t = run_evaluation_match(
-                    trainer, main_state.params, ckpt_params, eval_key
-                )
+                opponent_names.append(ckpt_name)
+                opponent_params.append(ckpt_params)
+
+            batched_p0 = jax.tree_util.tree_map(
+                lambda x: jnp.broadcast_to(
+                    x, (len(opponent_params), *x.shape)
+                ),
+                main_state.params,
+            )
+            batched_p1 = jax.tree_util.tree_map(
+                lambda *xs: jnp.stack(xs), *opponent_params
+            )
+            match_results = run_evaluation_matches(
+                trainer,
+                batched_p0,
+                batched_p1,
+                jax.random.split(eval_key, len(opponent_params)),
+            )
+            for opponent_name, result in zip(opponent_names, match_results):
+                w, t, p0_t, p1_t = map(int, result)
                 score0 = 1.0 if w == 0 else (0.0 if w == 1 else 0.5)
-                league.update_elos("MainAgent", ckpt_name, score0, step=step)
-                league.log_match("MainAgent", ckpt_name, w, t, p0_t, p1_t)
-                print(f"  MainAgent vs {ckpt_name}: Winner P{w} in {t} turns. ELO: {ckpt_name}={league.get_elo(ckpt_name)}")
+                league.update_elos("MainAgent", opponent_name, score0, step=step)
+                league.log_match(
+                    "MainAgent", opponent_name, w, t, p0_t, p1_t
+                )
+                print(
+                    f"  MainAgent vs {opponent_name}: Winner P{w} in {t} turns. "
+                    f"ELOs: MainAgent={league.get_elo('MainAgent')}, "
+                    f"{opponent_name}={league.get_elo(opponent_name)}"
+                )
             print("-" * 60)
 
         # 5. Save Checkpoints & Add to Pool
         if step % args.save_interval == 0:
+            main_state = tree_index(population_state, 0)
+            exploiter_state = tree_index(population_state, 1)
+            league_state = tree_index(population_state, 2)
             ckpt_name = f"MainAgent_v{step}"
             ckpt_path = f"checkpoints/{ckpt_name}.params"
             save_params(main_state.params, ckpt_path)
@@ -253,6 +313,7 @@ def main():
             print(f"Saved active agent checkpoints and registered '{ckpt_name}'.")
 
     # Save final parameters
+    main_state = tree_index(population_state, 0)
     save_params(main_state.params, "checkpoints/MainAgent.params")
     print("\nAlphaStar League Training Completed successfully!")
 

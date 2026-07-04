@@ -405,51 +405,46 @@ class JaxGeneralsEnv:
         return new_state, rewards
 
     def _get_obs(self, state: State) -> Dict[int, Dict[str, jnp.ndarray]]:
-        # Compute Fog of War visibility masks for both players
-        vis0 = self._get_visibility_mask(state.grid_owners, 0)
-        vis1 = self._get_visibility_mask(state.grid_owners, 1)
-        
-        # Mask cell types to hide enemy general under Fog of War
-        # Player 0: enemy general (type 4) is hidden unless visible
-        types_obs0 = jnp.where(
-            vis0 | (state.grid_types == 1) | (state.grid_types == 2) | (state.grid_types == 3),
-            state.grid_types,
-            0
+        # Build both player views together so XLA can fuse the player axis.
+        players = jnp.arange(2, dtype=state.grid_owners.dtype)
+        player_grid = players[:, None, None]
+        visibility = jax.vmap(
+            self._get_visibility_mask, in_axes=(None, 0)
+        )(state.grid_owners, players)
+        own = state.grid_owners[None, :, :] == player_grid
+        enemy = state.grid_owners[None, :, :] == (1 - player_grid)
+        neutral_city = (
+            (state.grid_types == 2) & (state.grid_owners == -1)
+        )[None, :, :]
+        always_visible_types = (
+            (state.grid_types == 1)[None, :, :]
+            | (state.grid_types == 2)[None, :, :]
+            | (state.grid_types[None, :, :] == (3 + player_grid))
         )
-        
-        # Player 1: enemy general (type 3) is hidden unless visible
-        types_obs1 = jnp.where(
-            vis1 | (state.grid_types == 1) | (state.grid_types == 2) | (state.grid_types == 4),
-            state.grid_types,
-            0
+        observed_types = jnp.where(
+            visibility | always_visible_types,
+            state.grid_types[None, :, :],
+            0,
         )
-        
-        # Construct observations for Player 0
-        obs0 = jnp.stack([
-            jnp.where(state.grid_owners == 0, state.grid_troops, 0),                       # Own troops
-            jnp.where((state.grid_owners == 1) & vis0, state.grid_troops, 0),               # Visible enemy troops
-            jnp.where((state.grid_types == 2) & (state.grid_owners == -1) & vis0, state.grid_troops, 0), # Visible neutral city troops
-            types_obs0,                                                                    # Masked cell types
-            vis0.astype(jnp.int32)                                                         # Visibility mask
-        ], axis=0)
-        
-        # Construct observations for Player 1
-        obs1 = jnp.stack([
-            jnp.where(state.grid_owners == 1, state.grid_troops, 0),                       # Own troops
-            jnp.where((state.grid_owners == 0) & vis1, state.grid_troops, 0),               # Visible enemy troops
-            jnp.where((state.grid_types == 2) & (state.grid_owners == -1) & vis1, state.grid_troops, 0), # Visible neutral city troops
-            types_obs1,                                                                    # Masked cell types
-            vis1.astype(jnp.int32)                                                         # Visibility mask
-        ], axis=0)
-        
+        observations = jnp.stack([
+            jnp.where(own, state.grid_troops[None, :, :], 0),
+            jnp.where(enemy & visibility, state.grid_troops[None, :, :], 0),
+            jnp.where(neutral_city & visibility, state.grid_troops[None, :, :], 0),
+            observed_types,
+            visibility.astype(jnp.int32),
+        ], axis=1)
+        action_masks = jax.vmap(
+            self.get_action_mask, in_axes=(None, 0)
+        )(state, players)
+
         return {
             0: {
-                "observation": obs0,
-                "action_mask": self.get_action_mask(state, 0)
+                "observation": observations[0],
+                "action_mask": action_masks[0],
             },
             1: {
-                "observation": obs1,
-                "action_mask": self.get_action_mask(state, 1)
+                "observation": observations[1],
+                "action_mask": action_masks[1],
             }
         }
 

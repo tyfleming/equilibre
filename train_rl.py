@@ -31,6 +31,12 @@ def main():
     parser.add_argument("--save_path", type=str, default="checkpoints/generals_ppo.params", help="Path to save weights")
     parser.add_argument("--reward_shaping_coef", type=float, default=1e-5, help="Weight for defensive reward shaping")
     parser.add_argument("--offensive_shaping_coef", type=float, default=5e-5, help="Weight for offensive reward shaping")
+    parser.add_argument("--devices", type=int, default=0, help="Accelerators to use (0 = all local devices)")
+    parser.add_argument("--attention", choices=("axial", "global", "none"), default="axial", help="Policy spatial mixer")
+    parser.add_argument("--trunk", choices=("residual", "separable", "legacy"), default="residual", help="Convolutional policy trunk")
+    parser.add_argument("--features", type=int, default=48, help="Policy trunk channel count")
+    parser.add_argument("--ppo_epochs", type=int, default=3, help="Optimization passes over each rollout")
+    parser.add_argument("--precision", choices=("float32", "bfloat16"), default="float32", help="Neural-network compute precision")
     
     args = parser.parse_args()
     
@@ -46,7 +52,15 @@ def main():
     print(f"Parallel Envs: {args.num_envs}")
     print(f"Rollout Length: {args.steps_per_rollout}")
     print(f"Total Steps: {args.steps}")
-    print(f"Device: {jax.devices()[0]}")
+    available_devices = jax.local_devices()
+    num_devices = len(available_devices) if args.devices == 0 else args.devices
+    if not 1 <= num_devices <= len(available_devices):
+        parser.error(f"--devices must be between 1 and {len(available_devices)}")
+    devices = available_devices[:num_devices]
+    if args.num_envs % num_devices:
+        parser.error("--num_envs must be divisible by the number of devices")
+    envs_per_device = args.num_envs // num_devices
+    print(f"Devices ({num_devices}): {', '.join(map(str, devices))}")
     print("-" * 60)
 
     # Initialize trainer
@@ -57,11 +71,17 @@ def main():
         num_cities=args.cities,
         learning_rate=args.learning_rate,
         ent_coef=args.ent_coef,
-        num_envs=args.num_envs,
+        num_envs=envs_per_device,
         steps_per_rollout=args.steps_per_rollout,
         batch_size=args.batch_size,
         reward_shaping_coef=args.reward_shaping_coef,
-        offensive_shaping_coef=args.offensive_shaping_coef
+        offensive_shaping_coef=args.offensive_shaping_coef,
+        axis_name="devices" if num_devices > 1 else None,
+        attention=args.attention,
+        trunk=args.trunk,
+        features=args.features,
+        ppo_epochs=args.ppo_epochs,
+        precision=args.precision,
     )
 
     # Initialize RNG keys
@@ -76,17 +96,32 @@ def main():
     print("Initializing environment states...")
     vmap_reset = jax.vmap(trainer.env.reset)
     reset_keys = jax.random.split(env_key, args.num_envs)
-    env_states, env_obses = vmap_reset(reset_keys)
+    if num_devices > 1:
+        train_state = jax.device_put_replicated(train_state, devices)
+        reset_keys = reset_keys.reshape(num_devices, envs_per_device, 2)
+        env_states, env_obses = jax.pmap(vmap_reset, devices=devices)(reset_keys)
+    else:
+        env_states, env_obses = vmap_reset(reset_keys)
     
     # Warmup / Compile train_step
     print("Compiling train_step to XLA JIT (this takes a few seconds)...")
     t_start = time.time()
     
     # We define a JIT compiled train_step function
-    jitted_train_step = jax.jit(trainer.train_step)
+    if num_devices > 1:
+        jitted_train_step = jax.pmap(
+            trainer.train_step,
+            axis_name="devices",
+            devices=devices,
+            donate_argnums=(0, 1, 2),
+        )
+    else:
+        jitted_train_step = jax.jit(trainer.train_step, donate_argnums=(0, 1, 2))
     
     # Execute a single training step to force XLA compilation
     step_key, loop_key = jax.random.split(loop_key)
+    if num_devices > 1:
+        step_key = jax.random.split(step_key, num_devices)
     train_state, env_states, env_obses, loss, mean_reward = jitted_train_step(
         train_state, env_states, env_obses, step_key
     )
@@ -100,33 +135,38 @@ def main():
     print("Starting training rollouts...")
     t_loop_start = time.time()
     
+    log_start = time.time()
+    log_step = 0
     for step in range(1, args.steps + 1):
-        t_step_start = time.time()
-        
         step_key, loop_key = jax.random.split(loop_key)
+        if num_devices > 1:
+            step_key = jax.random.split(step_key, num_devices)
         train_state, env_states, env_obses, loss, mean_reward = jitted_train_step(
             train_state, env_states, env_obses, step_key
         )
-        # Block to ensure accurate time measurement per step
-        jax.block_until_ready((train_state, env_states, env_obses, loss, mean_reward))
-        
-        t_step = time.time() - t_step_start
-        sps = (args.num_envs * args.steps_per_rollout) / t_step
-        
+
         # Log status
         if step == 1 or step % 10 == 0:
+            jax.block_until_ready((loss, mean_reward))
+            elapsed = time.time() - log_start
+            completed = step - log_step
+            sps = completed * args.num_envs * args.steps_per_rollout / elapsed
+            shown_loss = loss[0] if num_devices > 1 else loss
+            shown_reward = mean_reward[0] if num_devices > 1 else mean_reward
             print(
                 f"Step {step:4d}/{args.steps} | "
-                f"Loss: {float(loss):8.4f} | "
-                f"Mean Reward: {float(mean_reward):7.4f} | "
-                f"Time/Step: {t_step:.3f}s | "
+                f"Loss: {float(shown_loss):8.4f} | "
+                f"Mean Reward: {float(shown_reward):7.4f} | "
                 f"SPS: {sps:6.1f}"
             )
+            log_start, log_step = time.time(), step
             
         # Save checkpoints
         if step % args.save_interval == 0:
-            save_params(train_state.params, args.save_path)
+            params = jax.tree_util.tree_map(lambda x: x[0], train_state.params) if num_devices > 1 else train_state.params
+            save_params(params, args.save_path)
             
+    jax.block_until_ready(train_state)
     t_total = time.time() - t_loop_start
     print("=" * 60)
     print("TRAINING COMPLETED SUCCESSFULLY")
@@ -135,7 +175,8 @@ def main():
     print(f"Average SPS: {(args.steps * args.num_envs * args.steps_per_rollout) / t_total:.1f}")
     
     # Save final parameters
-    save_params(train_state.params, args.save_path)
+    params = jax.tree_util.tree_map(lambda x: x[0], train_state.params) if num_devices > 1 else train_state.params
+    save_params(params, args.save_path)
 
 if __name__ == "__main__":
     main()

@@ -3,7 +3,7 @@ import jax.numpy as jnp
 import flax
 import optax
 import numpy as np
-from typing import NamedTuple, Tuple, Dict, Any
+from typing import NamedTuple, Tuple, Dict, Any, Optional
 from generals_env.env import JaxGeneralsEnv, State
 from generals_env.rl_network import GeneralsPolicyValueNet
 
@@ -14,7 +14,7 @@ class Transition(NamedTuple):
     values: jnp.ndarray    # (2,)
     rewards: jnp.ndarray   # (2,)
     dones: jnp.ndarray     # (2,)
-    action_masks: jnp.ndarray # (2, H*W*4*2)
+    action_masks: jnp.ndarray # (2, H*W*4), split validity is duplicated
 
 class TrainState(NamedTuple):
     params: Any
@@ -33,73 +33,39 @@ def decode_flat_action(flat_action: jnp.ndarray, height: int, width: int) -> jnp
     row = rem // width
     return jnp.stack([row, col, direction, split], axis=-1)
 
-def compute_defensive_potential(state: State, height: int, width: int) -> jnp.ndarray:
-    """
-    Computes defensive clustering potential for both players.
-    Rewards clustering owned troops near own general.
-    """
-    # Find generals
-    g0_mask = state.grid_types == 3
-    g1_mask = state.grid_types == 4
-    
-    # Grid coordinates
-    r_coords = jnp.arange(height)[:, None]
-    c_coords = jnp.arange(width)[None, :]
-    
-    # Safe coordinates: fallback to (0,0) if general not found
-    g0_r = jnp.where(g0_mask.any(), jnp.argmax(g0_mask.any(axis=1)), 0)
-    g0_c = jnp.where(g0_mask.any(), jnp.argmax(g0_mask.any(axis=0)), 0)
-    
-    g1_r = jnp.where(g1_mask.any(), jnp.argmax(g1_mask.any(axis=1)), 0)
-    g1_c = jnp.where(g1_mask.any(), jnp.argmax(g1_mask.any(axis=0)), 0)
-    
-    # Distance grids
-    dist0 = jnp.abs(r_coords - g0_r) + jnp.abs(c_coords - g0_c)
-    dist1 = jnp.abs(r_coords - g1_r) + jnp.abs(c_coords - g1_c)
-    
-    # Exponential decay weights
-    weight0 = jnp.exp(-0.5 * dist0)
-    weight1 = jnp.exp(-0.5 * dist1)
-    
-    # Potentials
-    pot0 = jnp.sum((state.grid_owners == 0) * state.grid_troops * weight0)
-    pot1 = jnp.sum((state.grid_owners == 1) * state.grid_troops * weight1)
-    
-    return jnp.stack([pot0, pot1])
+def compute_shaping_potentials(
+    state: State, height: int, width: int
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Compute defensive and offensive potentials in one vectorized pass."""
+    flat_types = state.grid_types.reshape(-1)
+    general_indices = jnp.stack([
+        jnp.argmax(flat_types == 3),
+        jnp.argmax(flat_types == 4),
+    ])
+    general_rows = general_indices // width
+    general_cols = general_indices % width
 
-def compute_offensive_potential(state: State, height: int, width: int) -> jnp.ndarray:
-    """
-    Computes offensive clustering potential for both players.
-    Rewards clustering owned troops near the opponent's general.
-    """
-    # Find generals
-    g0_mask = state.grid_types == 3
-    g1_mask = state.grid_types == 4
-    
-    # Grid coordinates
-    r_coords = jnp.arange(height)[:, None]
-    c_coords = jnp.arange(width)[None, :]
-    
-    # Safe coordinates: fallback to (0,0) if general not found
-    g0_r = jnp.where(g0_mask.any(), jnp.argmax(g0_mask.any(axis=1)), 0)
-    g0_c = jnp.where(g0_mask.any(), jnp.argmax(g0_mask.any(axis=0)), 0)
-    
-    g1_r = jnp.where(g1_mask.any(), jnp.argmax(g1_mask.any(axis=1)), 0)
-    g1_c = jnp.where(g1_mask.any(), jnp.argmax(g1_mask.any(axis=0)), 0)
-    
-    # Distance grids
-    dist0 = jnp.abs(r_coords - g0_r) + jnp.abs(c_coords - g0_c)
-    dist1 = jnp.abs(r_coords - g1_r) + jnp.abs(c_coords - g1_c)
-    
-    # Exponential decay weights (decay factor 0.3 for wider offensive range)
-    weight0 = jnp.exp(-0.3 * dist0)
-    weight1 = jnp.exp(-0.3 * dist1)
-    
-    # Potentials: owned troops close to ENEMY general
-    pot0 = jnp.sum((state.grid_owners == 0) * state.grid_troops * weight1)
-    pot1 = jnp.sum((state.grid_owners == 1) * state.grid_troops * weight0)
-    
-    return jnp.stack([pot0, pot1])
+    rows = jnp.arange(height)[None, :, None]
+    cols = jnp.arange(width)[None, None, :]
+    distances = (
+        jnp.abs(rows - general_rows[:, None, None])
+        + jnp.abs(cols - general_cols[:, None, None])
+    )
+    # XLA constant-folds these small lookup tables; indexing avoids evaluating
+    # four grids of exponentials on every environment turn.
+    distance_axis = jnp.arange(height + width)
+    defensive_weights = jnp.exp(-0.5 * distance_axis)[distances]
+    offensive_weights = jnp.exp(-0.3 * distance_axis)[distances]
+
+    players = jnp.arange(2)[:, None, None]
+    owned_troops = (
+        state.grid_owners[None, :, :] == players
+    ) * state.grid_troops[None, :, :]
+    defensive = jnp.sum(owned_troops * defensive_weights, axis=(-2, -1))
+    offensive = jnp.sum(
+        owned_troops * offensive_weights[::-1], axis=(-2, -1)
+    )
+    return defensive, offensive
 
 class GeneralsPPOTrainer:
     def __init__(
@@ -120,6 +86,11 @@ class GeneralsPPOTrainer:
         batch_size: int = 256,
         reward_shaping_coef: float = 1e-5, # weight for defensive potential
         offensive_shaping_coef: float = 5e-5, # weight for offensive potential
+        axis_name: Optional[str] = None,
+        attention: str = "axial",
+        features: int = 48,
+        trunk: str = "residual",
+        precision: str = "float32",
     ):
         self.height = height
         self.width = width
@@ -134,6 +105,7 @@ class GeneralsPPOTrainer:
         self.clip_eps = clip_eps
         self.reward_shaping_coef = reward_shaping_coef
         self.offensive_shaping_coef = offensive_shaping_coef
+        self.axis_name = axis_name
         
         # Safety checks
         flat_size = num_envs * steps_per_rollout
@@ -145,7 +117,15 @@ class GeneralsPPOTrainer:
             num_mountains=num_mountains,
             num_cities=num_cities
         )
-        self.net = GeneralsPolicyValueNet(height=height, width=width)
+        compute_dtype = jnp.bfloat16 if precision == "bfloat16" else jnp.float32
+        self.net = GeneralsPolicyValueNet(
+            height=height,
+            width=width,
+            features=features,
+            attention=attention,
+            trunk=trunk,
+            compute_dtype=compute_dtype,
+        )
         self.tx = optax.chain(
             optax.clip_by_global_norm(0.5),
             optax.adam(learning_rate, eps=1e-5)
@@ -168,9 +148,7 @@ class GeneralsPPOTrainer:
         Runs network forward pass, masks logits, and samples action.
         """
         # Multi-agent batched forward: obs shape is (2, 5, H, W), action_mask is (2, H, W, 4, 2)
-        # We vmap over the 2 players
-        net_apply = jax.vmap(lambda o: self.net.apply(params, o))
-        logits, values = net_apply(obs) # logits: (2, H*W*8), values: (2, 1)
+        logits, values = self.net.apply(params, obs)
         
         # Flatten mask: (2, H*W*8)
         flat_mask = action_mask.reshape(2, -1)
@@ -179,14 +157,14 @@ class GeneralsPPOTrainer:
         masked_logits = jnp.where(flat_mask, logits, -1e9)
         
         # Sample action for each player
-        sample_key0, sample_key1 = jax.random.split(key)
-        act0 = jax.random.categorical(sample_key0, masked_logits[0])
-        act1 = jax.random.categorical(sample_key1, masked_logits[1])
-        actions = jnp.stack([act0, act1]) # (2,)
+        sample_keys = jax.random.split(key, masked_logits.shape[0])
+        actions = jax.vmap(jax.random.categorical)(sample_keys, masked_logits)
         
         # Compute log probabilities
-        log_probs = jax.vmap(jax.nn.log_softmax)(masked_logits)
-        action_log_probs = jnp.stack([log_probs[0, act0], log_probs[1, act1]]) # (2,)
+        log_probs = jax.nn.log_softmax(masked_logits, axis=-1)
+        action_log_probs = jnp.take_along_axis(
+            log_probs, actions[:, None], axis=-1
+        ).squeeze(-1)
         
         return actions, action_log_probs, values.squeeze(-1)
 
@@ -209,37 +187,37 @@ class GeneralsPPOTrainer:
         flat_actions, log_probs, values = self.select_action(params, obs_stack, mask_stack, act_key)
         
         # Decode actions to env format: (2, 4)
-        env_actions = jax.vmap(lambda a: decode_flat_action(a, self.height, self.width))(flat_actions)
+        env_actions = decode_flat_action(flat_actions, self.height, self.width)
         
         # Step env
         # Pass a split random key for potential environment stochasticity
         state_next, obs_next, rewards, dones, info = self.env.step(state, env_actions)
         
         # Shape rewards with Defensive and Offensive Potentials
-        potentials_def_before = compute_defensive_potential(state, self.height, self.width)
-        potentials_def_after = compute_defensive_potential(state_next, self.height, self.width)
-        potential_def_delta = potentials_def_after - potentials_def_before
-        
-        potentials_off_before = compute_offensive_potential(state, self.height, self.width)
-        potentials_off_after = compute_offensive_potential(state_next, self.height, self.width)
-        potential_off_delta = potentials_off_after - potentials_off_before
-        
-        shaped_rewards = rewards + self.reward_shaping_coef * potential_def_delta + self.offensive_shaping_coef * potential_off_delta
+        if self.reward_shaping_coef or self.offensive_shaping_coef:
+            potentials_before = compute_shaping_potentials(
+                state, self.height, self.width
+            )
+            potentials_after = compute_shaping_potentials(
+                state_next, self.height, self.width
+            )
+            shaped_rewards = (
+                rewards
+                + self.reward_shaping_coef * (potentials_after[0] - potentials_before[0])
+                + self.offensive_shaping_coef * (potentials_after[1] - potentials_before[1])
+            )
+        else:
+            shaped_rewards = rewards
         
         # If env is done, we reset it automatically using key in state
         # In JAX RL, auto-reset is standard to keep the shapes static
-        reset_key, new_key = jax.random.split(state_next.key)
-        reset_state, reset_obs = self.env.reset(reset_key)
-        
-        state_next = jax.tree_util.tree_map(
-            lambda x, y: jnp.where(dones.any(), x, y),
-            reset_state,
-            state_next
-        )
-        obs_next = jax.tree_util.tree_map(
-            lambda x, y: jnp.where(dones.any(), x, y),
-            reset_obs,
-            obs_next
+        # Do not build a random board on every turn. lax.cond executes reset
+        # only for terminal environments while retaining static JAX shapes.
+        state_next, obs_next = jax.lax.cond(
+            dones.any(),
+            lambda reset_key: self.env.reset(reset_key),
+            lambda _: (state_next, obs_next),
+            step_key,
         )
         
         transition = Transition(
@@ -249,7 +227,9 @@ class GeneralsPPOTrainer:
             values=values,
             rewards=shaped_rewards,
             dones=dones,
-            action_masks=mask_stack.reshape(2, -1)
+            # Both split choices have identical validity. Store one bit per
+            # source/direction and broadcast it during PPO updates.
+            action_masks=mask_stack[..., 0].reshape(2, -1)
         )
         
         return state_next, obs_next, transition
@@ -291,14 +271,18 @@ class GeneralsPPOTrainer:
         B, P, C, H, W = obs.shape
         flat_obs = obs.reshape(B * P, C, H, W)
         
-        logits, values = jax.vmap(lambda o: self.net.apply(params, o))(flat_obs)
+        logits, values = self.net.apply(params, flat_obs)
         logits = logits.reshape(B, P, -1)
         values = values.reshape(B, P)
         
         # Mask and evaluate log probs
-        flat_masks = action_masks.reshape(B, P, -1)
+        direction_masks = action_masks.reshape(B, P, -1)
+        flat_masks = jnp.broadcast_to(
+            direction_masks[..., None],
+            (*direction_masks.shape, 2),
+        ).reshape(B, P, -1)
         masked_logits = jnp.where(flat_masks, logits, -1e9)
-        log_probs = jax.vmap(jax.vmap(jax.nn.log_softmax))(masked_logits)
+        log_probs = jax.nn.log_softmax(masked_logits, axis=-1)
         
         # Gather selected action log probabilities
         # actions shape: (B, P)
@@ -316,7 +300,7 @@ class GeneralsPPOTrainer:
         vf_loss = 0.5 * jnp.square(values - targets).mean()
         
         # Entropy loss
-        probs = jax.vmap(jax.vmap(jax.nn.softmax))(masked_logits)
+        probs = jnp.exp(log_probs)
         entropy = -jnp.sum(probs * jnp.where(flat_masks, log_probs, 0.0), axis=-1).mean()
         
         total_loss = pi_loss + self.vf_coef * vf_loss - self.ent_coef * entropy
@@ -332,10 +316,8 @@ class GeneralsPPOTrainer:
     ) -> Tuple[jnp.ndarray, jnp.ndarray]:
         """
         Computes Generalized Advantage Estimation (GAE) backwards in time.
-        rewards: (T, 2)
-        values: (T, 2)
-        dones: (T, 2)
-        next_value: (2,)
+        rewards/values/dones: (T, ..., 2)
+        next_value: (..., 2)
         """
         T = rewards.shape[0]
         
@@ -407,6 +389,9 @@ class GeneralsPPOTrainer:
             (loss, aux), grads = grad_fn(
                 state_val.params, m_obs, m_actions, m_log_probs, m_advantages, m_targets, m_masks
             )
+            if self.axis_name is not None:
+                grads = jax.lax.pmean(grads, axis_name=self.axis_name)
+                loss = jax.lax.pmean(loss, axis_name=self.axis_name)
             
             # Apply gradient updates
             updates, new_opt_state = self.tx.update(grads, state_val.opt_state, state_val.params)
@@ -437,33 +422,37 @@ class GeneralsPPOTrainer:
         """
         rollout_key, update_key = jax.random.split(key)
         
-        # 1. Vectorized rollout collection over environment dimensions
-        vmap_collect = jax.vmap(
-            lambda s, o, k: self.collect_rollout(s, o, train_state.params, k),
-            in_axes=(0, 0, 0)
+        # 1. Scan time sequentially while vectorizing the independent
+        # environment axis inside each turn. This directly produces
+        # chronological (T, B_env, ...) transitions without a transpose.
+        rollout_keys = jax.random.split(
+            rollout_key, self.steps_per_rollout * self.num_envs
+        ).reshape(self.steps_per_rollout, self.num_envs, 2)
+
+        def batched_env_step(carry, step_keys):
+            states, obses = carry
+            next_states, next_obses, step_transitions = jax.vmap(
+                lambda s, o, k: self.play_env_step(
+                    s, o, train_state.params, k
+                )
+            )(states, obses, step_keys)
+            return (next_states, next_obses), step_transitions
+
+        (next_states, next_obses), transitions = jax.lax.scan(
+            batched_env_step,
+            (env_state, env_obs),
+            rollout_keys,
         )
-        
-        rollout_keys = jax.random.split(rollout_key, self.num_envs)
-        next_states, next_obses, transitions = vmap_collect(env_state, env_obs, rollout_keys)
-        
-        # Swap axes to chronological first format: (T, B_env, P, ...)
-        swap_fn = lambda x: x.swapaxes(0, 1)
-        transitions = jax.tree_util.tree_map(swap_fn, transitions)
         
         # 2. Estimate next values for GAE bootstrap
         obs_stack_next = jnp.stack([next_obses[0]["observation"], next_obses[1]["observation"]], axis=1) # (B_env, P, C, H, W)
         flat_obs_next = obs_stack_next.reshape(self.num_envs * 2, 5, self.height, self.width)
         
-        _, next_values = jax.vmap(lambda o: self.net.apply(train_state.params, o))(flat_obs_next)
+        _, next_values = self.net.apply(train_state.params, flat_obs_next)
         next_values = next_values.reshape(self.num_envs, 2)
         
-        # Vectorized GAE over environments (axis 1 of rollout matrix)
-        vmap_gae = jax.vmap(
-            lambda r, v, d, nv: self.compute_advantages(r, v, d, nv),
-            in_axes=(1, 1, 1, 0),
-            out_axes=(1, 1)
-        )
-        advantages, targets = vmap_gae(
+        # GAE's elementwise body naturally handles all environments/players.
+        advantages, targets = self.compute_advantages(
             transitions.rewards,
             transitions.values,
             transitions.dones,
@@ -479,6 +468,7 @@ class GeneralsPPOTrainer:
             
         updated_state, losses = jax.lax.scan(epoch_step, train_state, epoch_keys)
         mean_reward = transitions.rewards.mean()
+        if self.axis_name is not None:
+            mean_reward = jax.lax.pmean(mean_reward, axis_name=self.axis_name)
         
         return updated_state, next_states, next_obses, losses.mean(), mean_reward
-
