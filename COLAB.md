@@ -17,18 +17,46 @@ This guide outlines the runtime configuration, environment setup, and how to exp
 
 ## 2. Environment Setup (Colab Notebook Cell 1)
 
-Execute the following cell to install JAX dependencies. Colab pre-installs standard JAX, but running this guarantees optimal libraries and adds the tunneling package (`localtunnel` or `ngrok`) to view the live dashboard:
+Execute the following cell to install JAX dependencies. Colab pre-installs standard JAX, but running this guarantees optimal libraries and adds the tunneling package (`localtunnel`) to view the live dashboard:
 
 ```bash
 # 1. Install project dependencies
 !pip install flax optax chex fastapi uvicorn uvicorn[standard] nest-asyncio
 
-# 2. Clone the repository (or copy your local files)
-# !git clone <your-repo-url>
-# %cd equilibre
-
-# 3. Install localtunnel to expose the dashboard
+# 2. Install localtunnel to expose the dashboard
 !npm install -g localtunnel
+```
+
+---
+
+## 2b. Cloning the Private Repository Securely
+
+Since your repository `tyrellto/equilibre` is private, you must authenticate to clone it. We recommend using **Colab Secrets** (the key icon in the left sidebar) to avoid exposing your GitHub Personal Access Token (PAT) in the notebook:
+
+### Option A: Using Colab Secrets (Recommended)
+1. Generate a classic GitHub Personal Access Token (PAT) with `repo` scope.
+2. In Colab, click the **Secrets (Key)** icon in the left sidebar.
+3. Add a new secret:
+   * Name: `GITHUB_TOKEN`
+   * Value: `your_personal_access_token`
+4. Toggle the switch to **grant notebook access** to this secret.
+5. Execute this cell to clone and switch directories:
+
+```python
+from google.colab import userdata
+import os
+
+token = userdata.get('GITHUB_TOKEN')
+!git clone https://{token}@github.com/tyrellto/equilibre.git
+%cd equilibre
+```
+
+### Option B: Direct Clone (Manual URL)
+If you do not want to use Secrets, you can pass your token directly:
+
+```bash
+!git clone https://your_personal_access_token@github.com/tyrellto/equilibre.git
+%cd equilibre
 ```
 
 ---
