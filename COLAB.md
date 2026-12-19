@@ -29,24 +29,12 @@ Execute the following cell in your Colab notebook to install all required librar
 
 ---
 
-## 3. Cloning the Private Repository Securely
+## 3. Cloning the Repository
 
-Since `tyrellto/equilibre` is a private repository, use **Colab Secrets** to authenticate safely without exposing your token in the code cells:
-
-1. Generate a classic GitHub Personal Access Token (PAT) with `repo` scope.
-2. In the left-hand sidebar of Google Colab, click the **Secrets (Key)** icon.
-3. Create a new secret:
-   *   Name: `GITHUB_TOKEN`
-   *   Value: `your_personal_access_token`
-4. Toggle the switch to **grant notebook access** to this secret.
-5. Run the following cell:
+The repository is public, so no token is needed. Run the following cell:
 
 ```python
-from google.colab import userdata
-import os
-
-token = userdata.get('GITHUB_TOKEN')
-!git clone https://{token}@github.com/tyrellto/equilibre.git
+!git clone https://github.com/tyfleming/equilibre.git
 %cd equilibre
 ```
 

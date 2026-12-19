@@ -82,7 +82,7 @@ drive.mount("/content/drive")
 Clone the project into Drive and install it:
 
 ```bash
-!git clone https://github.com/tyrellto/equilibre.git /content/drive/MyDrive/equilibre
+!git clone https://github.com/tyfleming/equilibre.git /content/drive/MyDrive/equilibre
 %cd /content/drive/MyDrive/equilibre
 !python -m pip install -q -e .
 ```
